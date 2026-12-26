@@ -2124,7 +2124,8 @@ export class SeatLifecycleService {
    * Snapshot one seat's proposed fresh launch; `fresh` is mandatory and `stop` is intent.
    * No lifecycle lock, repair, material projection, native launch or persistent write
    * is entered. Siblings are listed as unchanged; no seat is reserved by the result.
-   * Known blockers set launchable=false; otherwise incomplete observations yield null.
+   * Known blockers set launchable=false; unknown tmux yields null; an unverifiable file
+   * only warns (complete=false), as launch does.
    * Unreadable tmux remains incomplete, never readiness. No launch command is built.
    * Errors are reduced to safe codes;
    * startup text, credentials and process output are not included in the response.
