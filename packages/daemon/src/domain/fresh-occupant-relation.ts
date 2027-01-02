@@ -1,5 +1,18 @@
 import type Database from "better-sqlite3";
 
+function parseEventObject(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw !== "string") return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : null;
+}
+
 /** Read an existing fresh-launch effect, fenced by the current generation.
  * Older builds could leave a detached predecessor unsuperseded. The owning
  * event still names the deliberate successor: timestamps and newest-row
@@ -24,7 +37,8 @@ export function readFreshOccupantRelations(db: Database.Database, rigId: string)
   `).all(rigId, rigId) as Array<{ payload: string }>;
   const relation: Record<string, string | null> = {};
   for (const row of events) {
-    const event = JSON.parse(row.payload) as Record<string, unknown>;
+    const event = parseEventObject(row.payload);
+    if (!event) continue;
     if (typeof event.nodeId !== "string" || !current.has(event.nodeId)
       || event.newGeneration !== current.get(event.nodeId)) continue;
     const id = typeof event.sessionId === "string" && event.sessionId ? event.sessionId : null;
@@ -56,8 +70,8 @@ export function readReadyFreshLaunchFences(db: Database.Database, rigId?: string
   `).all(...(rigId ? [rigId] : [])) as Array<{ seq: number; payload: string; nodeId: string; generation: string }>;
   const launches = new Map<string, { seq: number; sessionId: string | null; ready: boolean } | null>();
   for (const row of events) {
-    let event: Record<string, unknown>;
-    try { event = JSON.parse(row.payload) as Record<string, unknown>; } catch { continue; }
+    const event = parseEventObject(row.payload);
+    if (!event) continue;
     if (event.nodeId !== row.nodeId || event.newGeneration !== row.generation) continue;
     const sessionId = typeof event.sessionId === "string" && event.sessionId ? event.sessionId : null;
     const prior = launches.get(row.nodeId);
