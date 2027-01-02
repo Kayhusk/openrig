@@ -1,9 +1,9 @@
 import { readOpenRigEnv } from "./openrig-compat.js";
 import { sessionRigOf } from "./session-name.js";
 
-/** Same precedence as queue list: an explicit rig wins, -A widens, otherwise use the seat's rig. */
+/** A nonblank explicit rig wins, -A widens, otherwise use the seat's rig. Blank values behave like an omitted flag. */
 export function readRigScope(opts: { rig?: string; allRigs?: boolean }, infer = true): string | undefined {
-  if (opts.rig !== undefined) return opts.rig;
+  if (opts.rig?.trim()) return opts.rig;
   if (opts.allRigs || !infer) return undefined;
   const session = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME");
   return session ? sessionRigOf(session) : undefined;

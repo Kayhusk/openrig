@@ -109,7 +109,7 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     } finally { db.close(); }
   });
 
-  it("defaults to the seat rig, including jobs registered there for another rig, even with an older daemon", async () => {
+  it.each([[], ["--rig", ""], ["--rig", " \t "]].map((flags) => ({ flags })))("defaults to the seat rig with $flags, including cross-rig registrants and older daemons", async ({ flags }) => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "maker@alpha");
     const jobs = [
       { jobId: "incoming", state: "active", targetSession: "maker@alpha", registeredBySession: "ops@beta" },
@@ -117,7 +117,7 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
       { jobId: "other", state: "active", targetSession: "maker@beta", registeredBySession: "ops@beta" },
     ];
     const { deps, calls } = makeDeps({ routes: { "GET /api/watchdog/list?state=active&rig=alpha": { status: 200, data: jobs } } });
-    await createProgram({ watchdogDeps: deps }).parseAsync(["node", "rig", "watchdog", "list", "--full", "--json"]);
+    await createProgram({ watchdogDeps: deps }).parseAsync(["node", "rig", "watchdog", "list", "--full", "--json", ...flags]);
     expect(calls[0]?.path).toBe("/api/watchdog/list?state=active&rig=alpha");
     expect(JSON.parse(logs.at(-1)!).map((job: { jobId: string }) => job.jobId)).toEqual(["incoming", "outgoing"]);
     expect(errors.join("\n")).toMatch(/alpha.*--all-rigs/);
@@ -126,7 +126,11 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
   it.each([
     { flags: ["-A"], query: "state=active" },
     { flags: ["--all-rigs"], query: "state=active" },
+    { flags: ["--all-rigs", "--rig", ""], query: "state=active" },
+    { flags: ["--all-rigs", "--rig", " \t "], query: "state=active" },
     { flags: ["--target", "maker@beta"], query: "state=active&target=maker%40beta" },
+    { flags: ["--target", "maker@beta", "--rig", ""], query: "state=active&target=maker%40beta" },
+    { flags: ["--target", "maker@beta", "--rig", " \t "], query: "state=active&target=maker%40beta" },
     { flags: ["--all-rigs", "--rig", "beta", "--target", "maker@beta"], query: "state=active&target=maker%40beta&rig=beta" },
   ])("honors explicit watchdog selectors $flags", async ({ flags, query }) => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "maker@alpha");

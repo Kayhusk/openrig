@@ -655,17 +655,18 @@ Examples:
           throw new Error("Rig inventory is not an array");
         }
         const rigs = psResult.data;
+        const explicitRig = readRigScope(opts, false);
         let rig = readRigScope(opts);
         let targetRigs = rig !== undefined ? rigs.filter((entry) => entry.name === rig) : rigs;
 
-        if (rig !== undefined && opts.rig === undefined && targetRigs.length === 0) {
+        if (rig !== undefined && explicitRig === undefined && targetRigs.length === 0) {
           console.error(`Inferred rig "${rig}" not found; showing the full plan for all rigs.`);
           rig = undefined;
           targetRigs = rigs;
         }
 
-        if (opts.rig && targetRigs.length === 0) {
-          console.error(`Rig "${opts.rig}" not found. List rigs with: rig ps`);
+        if (explicitRig !== undefined && targetRigs.length === 0) {
+          console.error(`Rig "${explicitRig}" not found. List rigs with: rig ps`);
           process.exitCode = 1;
           return;
         }

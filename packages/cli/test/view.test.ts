@@ -54,20 +54,24 @@ describe("rig view CLI (PL-004 Phase B)", () => {
 
   afterEach(() => vi.unstubAllEnvs());
 
-  it.each(["activity", "recently-active", "pod-load", "held", "pickup"])("defaults %s to the seat's rig and labels object JSON", async (view) => {
+  it.each(["activity", "recently-active", "pod-load", "held", "pickup"].flatMap((view) =>
+    [[], ["--rig", ""], ["--rig", " \t "]].map((flags) => ({ view, flags })),
+  ))("defaults $view to the seat's rig and labels object JSON with $flags", async ({ view, flags }) => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "maker@alpha");
     const { deps, calls } = makeDeps({ routes: {
       [`GET /api/views/${view}?rig=alpha&limit=100`]: { status: 200, data: { rows: [] } },
     } });
-    await createProgram({ viewDeps: deps }).parseAsync(["node", "rig", "view", "show", view, "--json"]);
+    await createProgram({ viewDeps: deps }).parseAsync(["node", "rig", "view", "show", view, "--json", ...flags]);
     expect(calls[0]?.path).toBe(`/api/views/${view}?rig=alpha&limit=100`);
     expect(JSON.parse(logs.at(-1)!)).toMatchObject({ rows: [], scope: { rig: "alpha", widenWith: "--all-rigs" } });
   });
 
-  it.each(["founder", "escalations", "custom", "execution"])("keeps %s broad in a managed seat", async (view) => {
+  it.each(["founder", "escalations", "custom", "execution"].flatMap((view) =>
+    [[], ["--rig", ""], ["--rig", " \t "]].map((flags) => ({ view, flags })),
+  ))("keeps $view broad in a managed seat with $flags", async ({ view, flags }) => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "maker@alpha");
     const { deps, calls } = makeDeps();
-    await createProgram({ viewDeps: deps }).parseAsync(["node", "rig", "view", "show", view]);
+    await createProgram({ viewDeps: deps }).parseAsync(["node", "rig", "view", "show", view, ...flags]);
     expect(calls[0]?.path).toBe(`/api/views/${view}?limit=100`);
     expect(errors).toEqual([]);
   });

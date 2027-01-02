@@ -200,7 +200,11 @@ describe("rig compact-plan", () => {
 
   it.each([
     { flags: [], rigIds: ["rig-0"], scope: "test-rig" },
+    { flags: ["--rig", ""], rigIds: ["rig-0"], scope: "test-rig" },
+    { flags: ["--rig", " \t "], rigIds: ["rig-0"], scope: "test-rig" },
     { flags: ["-A"], rigIds: ["rig-0", "rig-1"], scope: undefined },
+    { flags: ["--all-rigs", "--rig", ""], rigIds: ["rig-0", "rig-1"], scope: undefined },
+    { flags: ["--all-rigs", "--rig", " \t "], rigIds: ["rig-0", "rig-1"], scope: undefined },
     { flags: ["--all-rigs", "--rig", "other"], rigIds: ["rig-1"], scope: "other" },
   ])("reads only selected inventories for $flags and labels narrowed JSON", async ({ flags, rigIds, scope }) => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "maker@test-rig");
@@ -210,13 +214,23 @@ describe("rig compact-plan", () => {
     expect(JSON.parse(logs.at(-1)!).scope).toEqual(scope ? { rig: scope, widenWith: "--all-rigs" } : undefined);
   });
 
-  it("falls back to the full plan with a note if the inferred rig no longer exists", async () => {
+  it.each([[], ["--rig", ""], ["--rig", " \t "]].map((flags) => ({ flags })))("falls back to the full plan if the inferred rig no longer exists with $flags", async ({ flags }) => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "maker@gone");
     const { deps, requestedPaths } = makeDeps();
-    await compactPlanCommand(deps).parseAsync(["node", "rig", "--json"]);
+    await compactPlanCommand(deps).parseAsync(["node", "rig", "--json", ...flags]);
     expect(requestedPaths).toEqual(["/api/ps", "/api/rigs/rig-0/nodes"]);
     expect(JSON.parse(logs.at(-1)!).summary.totalSeats).toBe(3);
     expect(errors.join("\n")).toMatch(/gone.*not found.*all rigs/);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each(["", " \t "])("keeps the outside-seat full plan for a blank explicit rig %j", async (blank) => {
+    const { deps, requestedPaths } = makeDeps({ rigNames: ["test-rig", "other"] });
+    await compactPlanCommand(deps).parseAsync(["node", "rig", "--json", "--rig", blank]);
+    expect(requestedPaths).toEqual(["/api/ps", "/api/rigs/rig-0/nodes", "/api/rigs/rig-1/nodes"]);
+    expect(JSON.parse(logs.at(-1)!).summary.totalSeats).toBe(3);
+    expect(JSON.parse(logs.at(-1)!).scope).toBeUndefined();
+    expect(errors).toEqual([]);
     expect(process.exitCode).toBeUndefined();
   });
 
