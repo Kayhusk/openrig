@@ -2084,6 +2084,26 @@ describe("rig seat restart --keep-conversation, Claude: requests and the journal
     expect(w.events().filter((e) => e.type === "seat.restart_in_place_started")).toHaveLength(1);
   });
 
+  it("refuses a restart requested while another runs, before checking its plan", async () => {
+    let signalled!: () => void;
+    let release!: () => void;
+    const atSignal = new Promise<void>((resolve) => { signalled = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const w = world({ guarded: true, onSignal: async () => { signalled(); await gate; } });
+    const first = planThenRun(w);
+    try {
+      await Promise.race([atSignal, first]);
+      const unplanned = w.service.restartInPlace({ seatRef: SEAT, reason: "retry" });
+      const planned = w.service.restartInPlace({ seatRef: SEAT, reason: "retry", fingerprint: "from an earlier plan" });
+      release();
+      const refused = { ok: false, code: "restart_in_progress" };
+      expect(await Promise.all([first, unplanned, planned])).toMatchObject([{ outcome: "restarted" }, refused, refused]);
+      expect(w.events().filter((e) => e.type === "seat.restart_in_place_started")).toHaveLength(1);
+    } finally {
+      release();
+    }
+  });
+
   // #4628: a start under this daemon with no result, while no restart of the seat runs in it, is a result that wasn't
   // recorded, not a restart in flight: it is reported as stale, not refused.
   it("a started restart with no result under this daemon, and none running, is reported as stale, not refused", async () => {

@@ -10,16 +10,18 @@ import { defaultTmuxFileOps, isStagedSendScriptPath, noticeLine, TmuxAdapter as 
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import type { SeatProcessLimitsNotice, SeatProcessLimitsReport, TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { HarnessLaunchResult, NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { InPlaceRestartIo, ProcessFacts } from "../src/domain/seat-restart-in-place.js";
-import { accountLineNames, accountTextMark, darwinProcessFacts, defaultInPlaceRestartIo, linesAfterAnchor, observeAfterStop, parseEffectiveSettings, procCmdlineArgv, shellWords } from "../src/domain/seat-restart-in-place.js";
+import { accountLineNames, accountTextMark, darwinProcessFacts, defaultInPlaceRestartIo, linesAfterAnchor, observeAfterStop, parseEffectiveSettings, procCmdlineArgv, RESTART_FINISHED, RESTART_STARTED, shellWords } from "../src/domain/seat-restart-in-place.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { CodexThreadIdResolver, type CodexThreadEvidence } from "../src/domain/codex-thread-id.js";
@@ -101,6 +103,8 @@ interface WorldOptions {
   daemonStartedAt?: Date;
   /** Awaited as the restart signals Codex: the restart is under way (#4628). */
   onSignal?: () => Promise<void>;
+  /** Real delivery guard on tmuxAdapter so overlapping restarts serialize under the seat's lifecycle lease. */
+  guarded?: boolean;
   /** Only post-relaunch process observations; preflight and stop retain the existing table. */
   replacementRows?: (read: number, rows: NativeProcessRow[]) => NativeProcessRow[];
   replacementTiming?: { pollMs: number; timeoutMs: number };
@@ -152,7 +156,7 @@ function facts(over: Partial<ProcessFacts> = {}): ProcessFacts {
 
 function world(options: WorldOptions = {}) {
   const shape = options.shape ?? "shell_backed";
-  const db = createFullTestDb();
+  const db = options.guarded ? cloneAllMigrationsTestDb() : createFullTestDb();
   dbs.push(db);
   const rigRepo = new RigRepository(db);
   const sessionRegistry = new SessionRegistry(db);
@@ -277,6 +281,7 @@ function world(options: WorldOptions = {}) {
       return { history: options.historyCapture ?? history.join("\n"), all: paneLines.join("\n") };
     },
   } as unknown as TmuxAdapter;
+  if (options.guarded) tmux.deliveryGuard = new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name));
 
   const launches: Array<{ command: string; resumeToken: string }> = [];
   /** The Codex home each resume proof was asked to read. */
@@ -1476,6 +1481,58 @@ describe("#1196 round 1: every exit after started records a result; stale starts
     w.eventBus.persistWithinTransaction = persist;
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true,
       staleRestart: { detail: expect.stringContaining("no restart of this seat is running in it") } });
+  });
+
+  /** Holds one restart at its stop signal while a second request queues behind it, then lets both settle. */
+  async function overlappingRestarts(prepare: (w: ReturnType<typeof world>) => void = () => {}) {
+    let signalled!: () => void;
+    let release!: () => void;
+    const atSignal = new Promise<void>((resolve) => { signalled = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const w = world({ guarded: true, onSignal: async () => { signalled(); await gate; } });
+    prepare(w);
+    const first = w.service.restartInPlace({ seatRef: SEAT, reason: "first" });
+    try {
+      await Promise.race([atSignal, first]);
+      // Fired outside onSignal so it does not inherit the first restart's lifecycle lease.
+      const second = w.service.restartInPlace({ seatRef: SEAT, reason: "retry" });
+      release();
+      return { w, settled: await Promise.allSettled([first, second]) };
+    } finally {
+      release();
+    }
+  }
+
+  it("refuses a restart requested while another runs, then allows the next one", async () => {
+    const { w, settled } = await overlappingRestarts();
+    expect(settled).toMatchObject([
+      { status: "fulfilled", value: { outcome: "restarted_account_unverified" } },
+      { status: "fulfilled", value: { ok: false, code: "restart_in_progress" } },
+    ]);
+    expect(w.events().filter((event) => event.type === RESTART_STARTED)).toHaveLength(1);
+    expect(w.launches).toHaveLength(1);
+    const later = await w.service.restartInPlace({ seatRef: SEAT, reason: "later" });
+    expect(later).toMatchObject({ outcome: "restarted_account_unverified" });
+    expect(w.launches).toHaveLength(2);
+  });
+
+  it("refuses a queued restart when the running one can't write its finished event, then reports it as stale (#4628)", async () => {
+    let failing = true;
+    const { w, settled } = await overlappingRestarts(({ eventBus }) => {
+      const persist = eventBus.persistWithinTransaction.bind(eventBus);
+      eventBus.persistWithinTransaction = ((event: { type: string }) => {
+        if (failing && event.type === RESTART_FINISHED) throw new Error("finished event not written");
+        return persist(event as never);
+      }) as typeof eventBus.persistWithinTransaction;
+    });
+    failing = false;
+    expect(settled[0]).toMatchObject({ status: "rejected" });
+    expect((settled[0] as PromiseRejectedResult).reason).toBeInstanceOf(Error);
+    expect(((settled[0] as PromiseRejectedResult).reason as Error).message).toBe("finished event not written");
+    expect(settled[1]).toMatchObject({ status: "fulfilled", value: { ok: false, code: "restart_in_progress" } });
+    expect(w.launches).toHaveLength(1);
+    const later = await w.service.restartInPlace({ seatRef: SEAT, reason: "later" });
+    expect(later).toMatchObject({ outcome: "restarted_account_unverified", staleRestart: { startedAt: expect.any(String) } });
   });
 
   it("--plan shows the last recorded result", async () => {
