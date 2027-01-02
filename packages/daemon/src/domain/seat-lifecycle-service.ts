@@ -3690,11 +3690,11 @@ export class SeatLifecycleService {
         || !isOneOf(raw["deliveryHint"], ["auto", "guidance_merge", "skill_install", "send_text"] as const)
         || typeof raw["required"] !== "boolean"
         || !isStringArrayOf(raw["appliesOn"], ["fresh_start", "restore"] as const)
-        || !isOptionalOneOf(raw["kind"], ["file"] as const)
-        || !isOptionalOneOf(raw["origin"], ["rig_culture", "member"] as const)) {
+        || !isOptionalOneOf(raw["kind"], ["file"] as const)) {
         return this.malformedStartupContext(nodeId, "resolved_files_json contains an invalid entry");
       }
-      // #261: recognized built-in startup files follow the running install.
+      // #261: recognized built-in startup files follow the running install. Optional provenance from a newer
+      // producer is ignored below when unknown; it must not refuse otherwise valid startup context.
       resolvedStartupFiles.push(reanchorBuiltinStartupFile({
         path: raw["path"],
         absolutePath: raw["absolutePath"],

@@ -61,6 +61,7 @@ import { execFileSync } from "node:child_process";
 import { nodesRoutes } from "../src/routes/sessions.js";
 import { compactNodeProjection } from "../../cli/src/commands/ps.js";
 import { roleMcpReader } from "../src/domain/role-mcp.js";
+import { reanchorBuiltinStartupFile } from "../src/domain/builtin-startup-files.js";
 import { stepWallClock } from "./helpers/wall-step.js";
 import { CLAUDE_MCP_SERVER_PROMPT, CLAUDE_MCP_SERVER_PROMPT_NUMBERED, MINE_PROMPT_REASON } from "./fixtures/claude-mcp-server-prompt.js";
 
@@ -2651,7 +2652,7 @@ describe("StartupOrchestrator", () => {
   });
 
   describe("#5975 rig culture in a community first input", () => {
-    async function launchCulture(opts: { names?: string[]; contents?: Record<string, string | undefined>; firstInput?: boolean; resume?: boolean; restore?: boolean; rebuild?: boolean; realBuilder?: boolean; unmarked?: boolean; reload?: boolean } = {}) {
+    async function launchCulture(opts: { names?: string[]; contents?: Record<string, string | undefined>; firstInput?: boolean; resume?: boolean; restore?: boolean; rebuild?: boolean; realBuilder?: boolean; unmarked?: boolean; reload?: boolean; movedInstall?: boolean; projectedCulture?: boolean } = {}) {
       const dir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "culture-first-input-"));
       try {
         nodeFs.writeFileSync(nodePath.join(dir, "synth.yaml"), `format: 1\nname: synth\ncommand: synth\nmaintainer: Example\nnames_conversation: true\nresume: true\n${opts.firstInput === false ? "" : "first_input: true\n"}startup_assisted: false\n`);
@@ -2703,8 +2704,22 @@ describe("StartupOrchestrator", () => {
             memberRoot!, { id: "dev", label: "Development", members: [], edges: [] },
             { id: "impl", agentRef: "local:agent", profile: "default", runtime: "synth", cwd: memberRoot!,
               startup: { files: [file(nodePath.relative(memberRoot!, culture)), file("member.md"), file(nodePath.relative(memberRoot!, culture))], actions: [] } });
+          if (opts.projectedCulture) {
+            const plan = { ...emptyPlan(), entries: [{ category: "guidance", effectiveId: "culture", absolutePath: culture,
+              sourceSpec: "agent", sourcePath: agentRoot!, resourcePath: "culture.md", mergeStrategy: "managed_block", classification: "safe_projection" }] } as ProjectionPlan;
+            // A profile can project the very file selected as rig culture. Native dedup remains unchanged.
+            expect(builder["dedupeProjectedManagedStartupFiles"](plan, files, mockAdapter()).some(file => file.origin === "rig_culture")).toBe(false);
+            files = builder["dedupeProjectedManagedStartupFiles"](plan, files, adapter);
+          }
+        }
+        if (opts.movedInstall) {
+          const oldRoot = nodePath.join(dir, "old", "node_modules", "@openrig", "cli", "daemon", "specs", "rigs", "launch", "synth");
+          rigRepo.setRigStartupLayers(seed.rigId, { root: oldRoot, cultureFile: "culture.md" });
+          files = [{ ...files[0]!, ownerRoot: oldRoot, absolutePath: nodePath.join(oldRoot, "culture.md") }];
+          texts[reanchorBuiltinStartupFile(files[0]!).absolutePath] = "CULTURE_SENTINEL";
         }
         if (opts.reload) {
+          const origins = files.filter(file => file.origin).map(file => file.origin);
           db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, '[]', 'synth')")
             .run(seed.nodeId, JSON.stringify(files));
           const lifecycle = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux });
@@ -2712,7 +2727,7 @@ describe("StartupOrchestrator", () => {
           expect(loaded.ok).toBe(true);
           if (!loaded.ok) throw new Error(loaded.refusal.message);
           files = loaded.context.resolvedStartupFiles;
-          expect(files.filter(file => file.origin).map(file => file.origin)).toEqual(["rig_culture", "member", "member", "member"]);
+          expect(files.filter(file => file.origin).map(file => file.origin)).toEqual(origins);
         }
         const result = await orchestrator.startNode(makeInput(seed, { adapter, includeDurableObligations: true, resolvedStartupFiles: files,
           startupActions: [makeAction({ type: "startup_proof", value: "authenticated" }), makeIdentityAction()],
@@ -2755,15 +2770,35 @@ describe("StartupOrchestrator", () => {
       ]);
     });
 
-    it.each(["agent", "", null, 42])("rejects malformed persisted startup origin without rewriting it (%j)", origin => {
+    it.each(["agent", "", null, 42, { future: true }])("reads unrecognized optional startup origin without rewriting it and still launches (%j)", async origin => {
       const seed = seedSession();
       const files = JSON.stringify([{ path: "culture.md", absolutePath: "/culture.md", ownerRoot: "/", origin,
         deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] }]);
       db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, '[]', 'synth')")
         .run(seed.nodeId, files);
       const lifecycle = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux });
-      expect(lifecycle.readStartupContext(seed.nodeId, "/")).toMatchObject({ ok: false, refusal: { code: "startup_context_malformed" } });
+      const loaded = lifecycle.readStartupContext(seed.nodeId, "/");
+      expect(loaded.ok).toBe(true);
+      if (!loaded.ok) throw new Error(loaded.refusal.message);
+      expect(loaded.context.resolvedStartupFiles[0]).not.toHaveProperty("origin");
       expect(db.prepare("SELECT resolved_files_json FROM node_startup_context WHERE node_id=?").get(seed.nodeId)).toEqual({ resolved_files_json: files });
+      const adapter = mockAdapter();
+      expect(await createOrchestrator().startNode(makeInput(seed, { adapter, resolvedStartupFiles: loaded.context.resolvedStartupFiles }))).toMatchObject({ ok: true });
+      expect(adapter.launchHarness).toHaveBeenCalledOnce();
+    });
+
+    it("delivers saved shipped culture after its install path is reanchored", async () => {
+      const r = await launchCulture({ movedInstall: true, reload: true });
+      expect(r.content).toContain("CULTURE_SENTINEL");
+      expect(r.remaining).not.toContain("culture.md");
+    });
+
+    it.each([false, true])("keeps implicit culture through managed-guidance dedup for community first input (reload: %s)", async reload => {
+      const r = await launchCulture({ realBuilder: true, projectedCulture: true, reload });
+      expect(r.content?.match(/[A-Z]+_SENTINEL/g)).toEqual([
+        "CULTURE_SENTINEL", "ROLE_SENTINEL", "CULTURE_SENTINEL", "PROFILE_SENTINEL", "CULTURE_SENTINEL",
+        "CULTURE_SENTINEL", "RIG_SENTINEL", "CULTURE_SENTINEL", "MEMBER_SENTINEL", "CULTURE_SENTINEL",
+      ]);
     });
 
     it("does not infer implicit culture provenance from unmarked authored paths", async () => {

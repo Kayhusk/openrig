@@ -1,5 +1,6 @@
 import { TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES, IDENTITY_ONLY_STARTUP_ASK } from "./startup-first-input.js";
 import fs from "node:fs";
+import { reanchorBuiltinStartupFile } from "./builtin-startup-files.js";
 import { currentSessionIdentityAction } from "./session-identity-action.js";
 import { ActivityGrantStore } from "./activity-grants.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE } from "./claude-activity-hooks.js";
@@ -812,9 +813,11 @@ export class StartupOrchestrator {
       && this.extractSessionIdentityAction(input.startupActions, context)
       ? rigRepo.getRigStartupLayers(input.rigId) : null;
     const culturePath = typeof cultureLayers?.cultureFile === "string" && cultureLayers.cultureFile
-      ? resolve(cultureLayers.root, cultureLayers.cultureFile) : null;
+      ? resolve(reanchorBuiltinStartupFile({ path: cultureLayers.cultureFile, ownerRoot: cultureLayers.root,
+        absolutePath: resolve(cultureLayers.root, cultureLayers.cultureFile) }).absolutePath) : null;
+    const matchesCulture = (file: ResolvedStartupFile) => resolve(reanchorBuiltinStartupFile(file).absolutePath) === culturePath;
     const rigCulture = culturePath === null ? undefined
-      : applicableFiles.find(f => f.origin === "rig_culture" && resolve(f.absolutePath) === culturePath);
+      : applicableFiles.find(f => f.origin === "rig_culture" && matchesCulture(f));
     let memberCultureReplaced = false;
     if (input.adapter.environment) {
       try {
@@ -827,7 +830,7 @@ export class StartupOrchestrator {
     let postLaunchFiles: ResolvedStartupFile[] = [];
     for (const f of applicableFiles) {
       // Replace one member workaround only. Agent/profile/rig entries and further deliberate repeats keep their order.
-      if (rigCulture && !memberCultureReplaced && f.origin === "member" && resolve(f.absolutePath) === culturePath) {
+      if (rigCulture && !memberCultureReplaced && f.origin === "member" && matchesCulture(f)) {
         memberCultureReplaced = true;
         continue;
       }

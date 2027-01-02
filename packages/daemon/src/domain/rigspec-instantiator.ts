@@ -1,4 +1,5 @@
 import { buildSessionIdentityAction } from "./session-identity-action.js";
+import { CommunityHarnessRuntimeAdapter } from "../adapters/community-harness-runtime-adapter.js";
 import { seatStorageKey } from "./seat-storage-key.js";
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
 import { readClaudeDeniedMcpServersForLaunch } from "./claude-denied-mcp-servers.js";
@@ -3099,7 +3100,7 @@ export class PodRigInstantiator {
       input.pod,
       input.member,
     );
-    const managedDedupedFiles = this.dedupeProjectedManagedStartupFiles(planResult.plan, resolvedFiles);
+    const managedDedupedFiles = this.dedupeProjectedManagedStartupFiles(planResult.plan, resolvedFiles, adapter);
     // P20 atom-4 PROTECT: hold back operator-edited skill targets (operator_conflict)
     // so the adapter never overwrites an operator's edit unless an internal caller sets
     // input.force. The warning names the source-edit/move-aside remedies available to users.
@@ -3706,6 +3707,7 @@ export class PodRigInstantiator {
   private dedupeProjectedManagedStartupFiles(
     plan: ProjectionPlan,
     files: ResolvedStartupFile[],
+    adapter: RuntimeAdapter,
   ): ResolvedStartupFile[] {
     const projectedManagedGuidancePaths = new Set(
       plan.entries
@@ -3713,6 +3715,11 @@ export class PodRigInstantiator {
         .map((entry) => entry.absolutePath),
     );
     return files.filter((file) => {
+      // Community adapters skip projected guidance: eligible fresh first inputs need the implicit culture itself.
+      // Other runtimes retain the existing managed-guidance deduplication.
+      if (file.origin === "rig_culture" && adapter instanceof CommunityHarnessRuntimeAdapter && adapter.firstInput() && !adapter.environment) {
+        return true;
+      }
       if (file.deliveryHint !== "guidance_merge") {
         return true;
       }
