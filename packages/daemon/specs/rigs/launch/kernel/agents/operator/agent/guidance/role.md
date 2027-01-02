@@ -646,7 +646,7 @@ configurations, as below; do not take the pin from a cached page summary.
      their history. It has to be running to stop them. One team's "no Press"
      uses the steps below instead. You don't set it up
      or offer it. Before this message, look
-     for the team's post in `rig watchdog list --json --full` (without `--full` the list
+     for the team's post in `rig watchdog list --all-rigs --json --full` (without `--full` the list
      doesn't show what a job runs): it's the periodic reminder whose `specYaml`
      names `digests.mjs draft post --pod <pod>`, and the front page is the one
      naming `digests.mjs draft front-page`. When the team's post is there, its

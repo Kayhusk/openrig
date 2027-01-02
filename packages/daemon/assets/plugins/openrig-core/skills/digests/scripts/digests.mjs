@@ -774,7 +774,7 @@ export function reminder({ kind, name, lead, me, folder, specDir, interval = 864
  * by the lead's own duties line). `draft team` is the reminder older Studio versions used.
  */
 export function podReminders(run, { pod, lead, rig = null, host = null }) {
-  let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
+  let jobs; try { const d = run(["watchdog", "list", "--all-rigs", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
   if (!Array.isArray(jobs)) return null;
   const want = { pod, rig, host }, out = { post: [], team: [] };
   const re = { exec: (/** @type {string} */ spec) => { const t = teamOfSpec(spec); return t && sameTeam(t, want) ? [null, t.kind] : null; } };
@@ -794,7 +794,7 @@ const journalSpec = (/** @type {string} */ workstream) => new RegExp(`digests\\.
  *  config: the Studio config setup was told (--config). A reminder that names another --config is another Studio's on this machine, so it
  *  doesn't count; one with no --config, or with this one, does. */
 export function journalReminders(run, { workstream, lead, config = null }) {
-  let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
+  let jobs; try { const d = run(["watchdog", "list", "--all-rigs", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
   if (!Array.isArray(jobs)) return null;
   const re = journalSpec(workstream), out = [];
   // The token is matched in the message as the seat reads it: a double-quoted message (reminder writes it as a JSON string, where a
@@ -820,7 +820,7 @@ export function journalReminders(run, { workstream, lead, config = null }) {
  *  rig's team), whoever it reminds, in a stable order: [{ pod, rig, host }]. null when the reminders can't be read. Pods with seats but no
  *  post reminder (housekeeping, say) aren't teams here. */
 export function postingTeams(run) {
-  let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
+  let jobs; try { const d = run(["watchdog", "list", "--all-rigs", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
   if (!Array.isArray(jobs)) return null;
   const teams = [];
   for (const j of jobs) {
@@ -987,7 +987,7 @@ export const hhmm = (/** @type {{ hh: number, mm: number }} */ t) => `${String(t
 export const secondsToFront = (/** @type {string} */ tz, now = Date.now()) => secondsToLocal(tz, now, FRONT_AT.hh, FRONT_AT.mm);
 /** The location's active front-page reminders ([{ jobId, target, interval }]), or null when the watchdog list can't be read. */
 export function frontPageReminders(run) {
-  let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
+  let jobs; try { const d = run(["watchdog", "list", "--all-rigs", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
   if (!Array.isArray(jobs)) return null;
   return jobs.filter((j) => j?.policy === "periodic-reminder" && j?.state === "active" && /digests\.mjs draft front-page(?![\w.-])/.test(String(j.specYaml ?? "")))
     .map((j) => ({ jobId: j.jobId, target: j.targetSession, interval: Number(j.intervalSeconds) || null, fired: !!j.lastFireAt, lastFireAt: j.lastFireAt,
@@ -1046,7 +1046,7 @@ export function registrarEnv(registrar, env = process.env) {
  *  never stops it), else null. Anything unreadable is null: the caller then registers as itself, as before. */
 export function standingRegistrar(run, { pod, lead, rig = null, host = null }) {
   try {
-    const d = run(["watchdog", "list", "--json", "--full"]), jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? []);
+    const d = run(["watchdog", "list", "--all-rigs", "--json", "--full"]), jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? []);
     const re = { test: (/** @type {string} */ spec) => { const t = teamOfSpec(spec); return !!t && t.kind === "post" && sameTeam(t, { pod, rig, host }); } };
     for (const j of jobs) {
       if (j?.policy !== "periodic-reminder" || j?.targetSession !== lead || j?.state !== "active" || !re.test(String(j.specYaml ?? ""))) continue;
@@ -1104,7 +1104,7 @@ function dailyDue(tz, now, base, { hh, mm }) {
  * local day's journal time instead, so a zone change doesn't leave a reminder repeating through the day. update(jobId, intervalSeconds) runs rig.
  */
 export function settleJournal({ run, update, workstream, lead, tz, now = Date.now() }) {
-  let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return []; }
+  let jobs; try { const d = run(["watchdog", "list", "--all-rigs", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return []; }
   if (!Array.isArray(jobs)) return [];
   const re = journalSpec(workstream);
   const changed = [];
@@ -1127,7 +1127,7 @@ export function settleJournal({ run, update, workstream, lead, tz, now = Date.no
  * Only this pod's post reminders for this lead; a change under a minute is none. update(jobId, intervalSeconds) runs rig.
  */
 export function settlePost({ run, update, pod, lead, tz, now = Date.now(), rig = null, host = null }) {
-  let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return []; }
+  let jobs; try { const d = run(["watchdog", "list", "--all-rigs", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return []; }
   if (!Array.isArray(jobs)) return [];
   const re = { test: (/** @type {string} */ spec) => { const t = teamOfSpec(spec); return !!t && t.kind === "post" && sameTeam(t, { pod, rig, host }); } };
   const changed = [];

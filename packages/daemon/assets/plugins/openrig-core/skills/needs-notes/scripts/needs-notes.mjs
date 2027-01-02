@@ -163,7 +163,7 @@ export function reminder({ target, by, specDir }) {
 
 /** The active needs-notes reminders: [{ jobId, target }], or null when the watchdog list can't be read. */
 export function activeReminders(run = rig) {
-  let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
+  let jobs; try { const d = run(["watchdog", "list", "--all-rigs", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
   if (!Array.isArray(jobs)) return null;
   return jobs.filter((j) => j?.policy === "periodic-reminder" && j?.state === "active" && REMINDER_SPEC.test(String(j.specYaml ?? "")))
     .map((j) => ({ jobId: j.jobId, target: j.targetSession }));
@@ -173,7 +173,7 @@ export function activeReminders(run = rig) {
  *  operator_stopped; this script never stops one), as Studio's Press duties read a stop. { jobId } or null; { unreadable: true } when the
  *  list can't be read (then nobody knows, and it's never taken as "not stopped"). */
 export function stoppedByPerson(run = rig) {
-  let jobs; try { const d = run(["watchdog", "list", "--all", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return { unreadable: true }; }
+  let jobs; try { const d = run(["watchdog", "list", "--all-rigs", "--all", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return { unreadable: true }; }
   if (!Array.isArray(jobs)) return { unreadable: true };
   const newest = jobs.filter((j) => j?.policy === "periodic-reminder" && j?.state !== "active" && REMINDER_SPEC.test(String(j.specYaml ?? "")))
     .sort((a, b) => (Date.parse(b.registeredAt) || 0) - (Date.parse(a.registeredAt) || 0))[0];

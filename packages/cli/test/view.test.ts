@@ -72,6 +72,17 @@ describe("rig view CLI (PL-004 Phase B)", () => {
     expect(errors).toEqual([]);
   });
 
+  it("does not label a custom view's two-rig output as filtered by an explicit rig", async () => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "maker@alpha");
+    const rows = [{ destination_session: "maker@alpha" }, { destination_session: "maker@beta" }];
+    const { deps } = makeDeps({ routes: {
+      "GET /api/views/custom?rig=alpha&limit=100": { status: 200, data: { viewName: "custom", rows } },
+    } });
+    await createProgram({ viewDeps: deps }).parseAsync(["node", "rig", "view", "show", "custom", "--rig", "alpha", "--json"]);
+    expect(JSON.parse(logs.at(-1)!)).toEqual({ viewName: "custom", rows });
+    expect(errors.join("\n")).toMatch(/custom.*--rig.*not applied/i);
+  });
+
   it("widens with -A, but an explicit rig wins and array output labels scope on stderr", async () => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "maker@alpha");
     const { deps, calls } = makeDeps();

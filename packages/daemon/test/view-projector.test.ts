@@ -221,6 +221,14 @@ describe("ViewProjector (PL-004 Phase B; L5 read-only projections)", () => {
     expect(result.rowCount).toBeGreaterThan(0);
   });
 
+  it("keeps a custom definition's rows from two rigs even when the caller names a rig", async () => {
+    await queueRepo.create({ sourceSession: "reader@other", destinationSession: "maker@other", body: "other rig", nudge: false });
+    projector.registerCustomView({ viewName: "all-teams", definition: "SELECT destination_session FROM queue_items WHERE state = 'pending'", registeredBySession: "operator@kernel" });
+    const result = projector.show("all-teams", { rig: "product-lab" });
+    expect(result.rows.some(row => row.destination_session === "planning@product-lab")).toBe(true);
+    expect(result.rows.some(row => row.destination_session === "maker@other")).toBe(true);
+  });
+
   it("registerCustomView rejects reserved built-in name", () => {
     try {
       projector.registerCustomView({

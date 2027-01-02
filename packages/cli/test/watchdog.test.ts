@@ -1,4 +1,8 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
+import { Hono } from "hono";
+import { createFullTestDb } from "../../daemon/test/helpers/test-app.js";
+import { WatchdogJobsRepository } from "../../daemon/src/domain/watchdog-jobs-repository.js";
+import { watchdogRoutes } from "../../daemon/src/routes/watchdog.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -83,6 +87,27 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
   });
 
   afterEach(() => vi.unstubAllEnvs());
+
+  it("the shipped operator command finds a Studio-registered post for another rig", async () => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "operator-agent@kernel");
+    const db = createFullTestDb();
+    try {
+      const repo = new WatchdogJobsRepository(db);
+      const job = repo.register({ policy: "periodic-reminder", targetSession: "lead@other-team", intervalSeconds: 86400,
+        registeredBySession: "openrig-studio", specYaml: 'policy: periodic-reminder\ntarget:\n  session: lead@other-team\nmessage: "node /s/digests.mjs draft post --pod dev"\n' });
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("watchdogJobsRepo" as never, repo as never); await next(); });
+      app.route("/api/watchdog", watchdogRoutes());
+      const { deps } = makeDeps();
+      deps.clientFactory = () => ({ get: async (url: string) => {
+        const response = await app.request(url); return { status: response.status, data: await response.json() };
+      } }) as ReturnType<WatchdogDeps["clientFactory"]>;
+      const role = readFileSync(new URL("../../daemon/specs/rigs/launch/kernel/agents/operator/agent/guidance/role.md", import.meta.url), "utf8");
+      const command = /`(rig watchdog list[^`]+)`/.exec(role)![1]!.split(/\s+/);
+      await createProgram({ watchdogDeps: deps }).parseAsync(["node", ...command]);
+      expect(JSON.parse(logs.at(-1)!).map((row: { jobId: string }) => row.jobId)).toContain(job.jobId);
+    } finally { db.close(); }
+  });
 
   it("defaults to the seat rig, including jobs registered there for another rig, even with an older daemon", async () => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "maker@alpha");

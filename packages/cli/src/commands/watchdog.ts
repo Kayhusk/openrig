@@ -338,7 +338,7 @@ The returned job id can be attached to a deliberate park with: rig queue block <
     .option("--limit <n>", "Result limit (default: 100 unless --full or --policy is set)", positiveIntArg)
     .option("--state <states>", "Only jobs in these states (active, stopped, terminal; comma-separated), chosen by the daemon")
     .option("--target <session>", "Only jobs that target this session, chosen by the daemon")
-    .option("--rig <name>", "Jobs targeted at or registered by this rig (default: current rig, unless --target is given)")
+    .option("--rig <name>", "Jobs whose stored target or registrant belongs to this rig (default: current rig, unless --target is given)")
     .option("-A, --all-rigs", "Show jobs across all rigs")
     .option("--policy <name>", "Only jobs with this exact policy name, chosen by the daemon")
     .option("--json", "JSON output for agents (compact unless --full)")
