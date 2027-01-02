@@ -759,8 +759,9 @@ rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
 
 In a managed seat, `show activity`, `recently-active`, `pod-load`, `held` and `pickup` default to the rig in the
 session name. Incoming and outgoing handoffs both match. `founder`, `escalations`, execution and custom views
-keep their broad defaults. `--all-rigs` (`-A`) widens the read; an explicit `--rig` takes precedence. Outside a
-managed seat the default is unchanged. Narrowed object JSON includes `scope: { rig, widenWith: "--all-rigs" }`;
+keep their broad defaults. `--all-rigs` (`-A`) widens the read; an explicit `--rig` takes precedence for the seven
+queue-backed built-in views. Execution and custom views do not apply `--rig`; the CLI warns instead of labelling
+their broad output as filtered. Outside a managed seat the default is unchanged. Narrowed object JSON includes `scope: { rig, widenWith: "--all-rigs" }`;
 other output names the rig and widening flag on stderr.
 
 ### terminal

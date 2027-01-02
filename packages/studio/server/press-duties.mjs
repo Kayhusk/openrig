@@ -415,7 +415,7 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
 
   /** The location's active Press duties, each with its spec and registrar; null when the watchdog can't be read. */
   async function duties() {
-    const d = parse(await rig(["watchdog", "list", "--json", "--full"]));
+    const d = parse(await rig(["watchdog", "list", "--all-rigs", "--json", "--full"]));
     const jobs = Array.isArray(d) ? d : Array.isArray(d?.jobs) ? d.jobs : Array.isArray(d?.items) ? d.items : null;
     if (!jobs) return null;
     const out = [];
@@ -494,7 +494,7 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
   let stoppedCache;
   async function stopped() {
     if (stoppedCache !== undefined) return stoppedCache;
-    const d = parse(await rig(["watchdog", "list", "--all", "--json", "--full"]));
+    const d = parse(await rig(["watchdog", "list", "--all-rigs", "--all", "--json", "--full"]));
     const jobs = Array.isArray(d) ? d : Array.isArray(d?.jobs) ? d.jobs : Array.isArray(d?.items) ? d.items : null;
     return (stoppedCache = jobs ? jobs.filter((j) => j && j.policy === "periodic-reminder" && j.state !== "active" && typeof j.specYaml === "string" && PRESS_SPEC.test(j.specYaml)) : null);
   }

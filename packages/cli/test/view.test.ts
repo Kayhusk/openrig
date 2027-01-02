@@ -83,6 +83,16 @@ describe("rig view CLI (PL-004 Phase B)", () => {
     expect(errors.join("\n")).toMatch(/custom.*--rig.*not applied/i);
   });
 
+  it("does not label the broad execution document as filtered by an explicit rig", async () => {
+    const data = { viewName: "execution", rows: [{ rigs: ["alpha", "beta"] }] };
+    const { deps } = makeDeps({ routes: {
+      "GET /api/views/execution?rig=alpha&limit=100": { status: 200, data },
+    } });
+    await createProgram({ viewDeps: deps }).parseAsync(["node", "rig", "view", "show", "execution", "--rig", "alpha", "--json"]);
+    expect(JSON.parse(logs.at(-1)!)).toEqual(data);
+    expect(errors.join("\n")).toMatch(/execution.*--rig.*not applied/i);
+  });
+
   it("widens with -A, but an explicit rig wins and array output labels scope on stderr", async () => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "maker@alpha");
     const { deps, calls } = makeDeps();

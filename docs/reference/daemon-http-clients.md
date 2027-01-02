@@ -683,7 +683,7 @@ Detail reads remain separate; clients need not fetch every body just to label co
 - **Watchdog jobs:** `GET /api/watchdog/list` with no query returns every job as an array, stopped and terminal
   history included, so on a long-lived daemon it grows with every job ever registered. To read only what you need, add
   any of `state` (`active`, `stopped` or `terminal`; repeat it or separate several with commas), `target` (a session),
-  `rig` (the exact rig leg of either the target or the registering session), `policy` (an exact policy name)
+  `rig` (the exact rig leg of either the stored target or the registering session), `policy` (an exact policy name)
   and `limit` (1 to 1,000). These filters combine. The answer is then one page, `{ jobs, nextAfter }`, in registration order (then job id),
   chosen by the database rather than filtered after reading every job. `nextAfter` is a job id: pass it as `after` for
   the next page. It is `null` when the page completes the selection, so a short page with a `null` `nextAfter` is the

@@ -65,6 +65,30 @@ const make = (w, { configFile = "/studio-ui.json", roster = [...KERNEL, ...SHOP]
   return { d, r, logs };
 };
 
+test("a Studio inheriting a kernel seat still finds another rig's active Press duties", async () => {
+  const w = world({ jobs: [{ jobId: "existing-post", targetSession: "booking-lead@shop",
+    specYaml: `message: "node ${SKILL} draft post --pod booking"`, registeredBySession: REGISTRAR }] });
+  const rig = w.rig;
+  w.rig = (args, opts) => args[1] === "list" && !args.includes("--all-rigs")
+    ? Promise.resolve({ code: 0, out: '{"jobs":[]}', err: "" }) : rig(args, opts);
+  await make(w, { env: { OPENRIG_SESSION_NAME: "operator-agent@kernel" } }).d.check();
+  assert.equal(w.skillCalls.filter(call => call.args.includes("--pod")).length, 0, "the existing other-rig post needs no setup");
+});
+
+test("a Studio inheriting a kernel seat keeps another rig's operator-stopped opt-outs", async () => {
+  const stopped = (jobId, text) => ({ jobId, state: "stopped", terminalReason: "operator_stopped", targetSession: "booking-lead@shop",
+    registeredBySession: REGISTRAR, registeredAt: new Date(T0 - 86400_000).toISOString(), specYaml: `message: "node ${SKILL} ${text}"` });
+  const w = world({ jobs: [stopped("post", "draft post --pod booking"), stopped("front", "draft front-page --tz UTC")] });
+  const rig = w.rig;
+  w.rig = (args, opts) => args[1] === "list" && !args.includes("--all-rigs")
+    ? Promise.resolve({ code: 0, out: '{"jobs":[]}', err: "" }) : rig(args, opts);
+  const { d } = make(w, { env: { OPENRIG_SESSION_NAME: "operator-agent@kernel" } });
+  await d.check();
+  assert.equal(w.active().length, 0);
+  assert.equal(d.status()["post:01SHOP\nbooking"].state, "opted-out");
+  assert.equal(d.status().front.state, "opted-out");
+});
+
 test("a fresh team gets one post duty and the location one front page, both owned by openrig-studio, run as the lead without seat identity", async () => {
   const w = world(), { d } = make(w);
   await d.check();

@@ -79,10 +79,11 @@ export function viewCommand(depsOverride?: ViewDeps): Command {
       await withClient(deps, async (client) => {
         const path = `/api/views/${encodeURIComponent(viewName)}${query ? `?${query}` : ""}`;
         const res = await client.get<unknown>(path);
-        // Stored custom SQL keeps its existing scope; only the built-in views apply the rig option.
-        const appliesRig = ["activity", "recently-active", "pod-load", "held", "pickup", "founder", "escalations", "execution"].includes(viewName);
+        // Custom SQL and the execution document keep their existing broad scope.
+        const appliesRig = ["activity", "recently-active", "pod-load", "held", "pickup", "founder", "escalations"].includes(viewName);
         if (res.status < 400 && rig !== undefined && !appliesRig) {
-          console.error(`Custom view "${viewName}" runs its stored definition; --rig is not applied.`);
+          console.error(viewName === "execution" ? "Execution view: --rig is not applied to its document."
+            : `Custom view "${viewName}" runs its stored definition; --rig is not applied.`);
         }
         printResult(opts.json ?? false, res.status < 400 ? labelReadRigScope(res.data, appliesRig ? rig : undefined, opts.json ?? false) : res.data, res.status);
       });

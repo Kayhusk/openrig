@@ -201,7 +201,7 @@ runtime switch run the same cleanup, so a stopped job's `terminalReason` also re
 
 A stopped job stays stopped, so the successor registers again the wakes it still needs:
 
-- **Check the active jobs first:** `rig watchdog list --full` shows the active jobs targeted at or registered by your rig. A wake that is still active needs
+- **Check the active jobs first:** `rig watchdog list --full` shows the active jobs whose stored target or registrant belongs to your rig. A wake that is still active needs
   no new job, and a second one would fire twice.
 - **List the stopped jobs:** `rig watchdog list --all --full`. This is your rig's history: every matching job stopped by this
   handover and by every earlier one, with the same `terminalReason` and no stop time. Without `--full`, the list
