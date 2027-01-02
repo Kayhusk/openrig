@@ -775,6 +775,7 @@ export class SeatActivityService {
       backgroundWork: null, // a new occupant never inherits the old one's shell
       usageLimit: null, // nor the old one's usage limit
       decidedBy: null,
+      decidedAt: null,
       seq: seat.arbitrated.seq + 1, // the swap IS a visible event
       changedAt: at,
       rungs: this.rungsView(seat),
@@ -909,6 +910,7 @@ export class SeatActivityService {
           backgroundWork: null,
           usageLimit: null,
           decidedBy: null,
+          decidedAt: null,
           seq: 0,
           changedAt: this.now().toISOString(),
           rungs: [],
@@ -1197,6 +1199,7 @@ export class SeatActivityService {
     const candidate = this.rawCandidate(seat);
     let nextActivity: ActivityValue = candidate?.activity ?? "unknown";
     let decidedBy: EvidenceRungId | null = candidate?.rung ?? null;
+    let decidedAt: string | null = candidate?.observedAt ?? null;
 
     // Debounce bookkeeping runs on the SAMPLING OBSERVATIONS themselves (regardless of
     // which rung currently decides): consecutive idle observations while the arbitrated
@@ -1221,6 +1224,7 @@ export class SeatActivityService {
       if (seat.pendingIdle.ticks < SAMPLING_IDLE_DEBOUNCE_TICKS && !capped) {
         nextActivity = "working"; // held — the mid-turn lull must not flip the state
         decidedBy = seat.arbitrated.decidedBy;
+        decidedAt = seat.arbitrated.decidedAt ?? null;
       } else {
         seat.pendingIdle = null;
       }
@@ -1239,6 +1243,7 @@ export class SeatActivityService {
     if (held) {
       nextActivity = "unknown";
       decidedBy = usageLimit ? held.rung : null;
+      decidedAt = usageLimit ? held.observedAt : null;
     }
 
     // Codex permission hooks need probe confirmation after grace; Claude hooks latch
@@ -1308,6 +1313,7 @@ export class SeatActivityService {
       backgroundWork,
       usageLimit,
       decidedBy,
+      decidedAt,
       seq: changed ? seat.arbitrated.seq + 1 : seat.arbitrated.seq,
       changedAt: changed ? this.now().toISOString() : seat.arbitrated.changedAt,
       rungs: this.rungsView(seat),
