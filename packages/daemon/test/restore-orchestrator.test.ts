@@ -265,6 +265,32 @@ describe("RestoreOrchestrator", () => {
     }
   });
 
+  it("checks explicitly fresh checkpoint guidance against the newly saved selection", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-checkpoint-guidance-"));
+    const start = vi.spyOn(StartupOrchestrator.prototype, "startNode");
+    try {
+      const source = path.join(cwd, "old.md"); fs.writeFileSync(source, "old");
+      const snapshot = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code", cwd }],
+        edges: [], resumeType: "claude_id", resumeToken: "old-conversation", withCheckpoint: "worker" });
+      const worker = snapshot.data.nodes[0];
+      const oldFile = { path: "old.md", absolutePath: source, ownerRoot: cwd, deliveryHint: "guidance_merge" as const,
+        required: true, appliesOn: ["fresh_start" as const, "restore" as const] };
+      updateSnapshotData(snapshot, data => { data.nodeStartupContext = { [worker.id]: {
+        runtime: "claude-code", projectionEntries: [], resolvedStartupFiles: [oldFile], startupActions: [],
+      } }; });
+      const adapters = mockFreshAdapters();
+      const result = await createOrchestrator({ resolveStartupSelection: async () => ({ ok: true, files: [], guidance: [], actions: [] }) })
+        .restore(snapshot.id, { adapters, freshLogicalIds: ["worker"] });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(start).toHaveBeenCalledWith(expect.objectContaining({ isRestore: false, resumeToken: undefined }));
+      if (result.ok) {
+        expect(result.result.nodes[0]?.guidanceGaps).toBeUndefined();
+        expect(result.result.nodes[0]?.status).toBe("rebuilt");
+        expect(result.result.warnings).not.toContainEqual(expect.stringContaining("lacks the OpenRig blocks old.md"));
+      }
+    } finally { start.mockRestore(); fs.rmSync(cwd, { recursive: true, force: true }); }
+  });
+
   it("explicit fresh fallback applies a later saved text override to an older snapshot", async () => {
     const snapshot = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code", cwd: "/tmp" }],
       edges: [], resumeType: "claude_id", resumeToken: "old", withCheckpoint: "worker" });

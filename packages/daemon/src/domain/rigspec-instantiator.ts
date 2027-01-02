@@ -2585,12 +2585,29 @@ export class PodRigInstantiator {
     }
     const resolved = await this.resolvePersistedSeatConfig(rigId, nodeId, "current");
     if (!resolved.ok) return resolved;
-    const planned = planProjection({ ...resolved, fsOps: this.deps.fsOps });
+    const runtime = resolved.config.runtime;
+    const plugin = runtime === "claude-code" ? seatSkillPluginDirForNode(this.deps.db, nodeId) : undefined;
+    const storedRoot = runtime === "codex" ? seatSkillPathsForNode(this.deps.db, nodeId)?.skillsRoot
+      : plugin ? nodePath.join(plugin, "skills") : undefined;
+    const skillsRoot = storedRoot ?? refusedSeatSkillsRootForNode(this.deps.db, nodeId)?.skillsRoot;
+    const adapter = this.deps.adapters[runtime];
+    const binding = this.deps.sessionRegistry.getBindingForNode(nodeId);
+    const manifest = new ProjectionManifestStore(this.deps.db);
+    const planned = planProjection({ ...resolved, fsOps: this.deps.fsOps,
+      resolveTargetPath: (category, id, cwd, source) => runtime === "codex" && category === "skill"
+        ? nodePath.join(resourceDirectoryPath(skillsRoot ?? nodePath.join(cwd, ".agents", "skills"), id), "SKILL.md")
+        : runtime === "claude-code" && category === "skill" && skillsRoot
+          ? nodePath.join(resourceDirectoryPath(skillsRoot, id), "SKILL.md")
+          : category === "skill" && adapter?.skillTargetPath && binding?.tmuxSession
+            ? adapter.skillTargetPath(binding.tmuxSession, id)
+            : claudeConflictTargetPath(category, id, cwd, source, this.deps.rigRepo.getRigClaudeManagedBlockFile(rigId) ?? undefined),
+      lastHashLookup: target => manifest.lastHash(target),
+    });
     if (!planned.ok) return { ok: false, reason: planned.errors.join("; ") };
-    const files = this.dedupeProjectedManagedStartupFiles(planned.plan, resolved.startupFiles());
+    const files = filterProtectedProjections(this.dedupeProjectedManagedStartupFiles(planned.plan, resolved.startupFiles()), planned.plan).delivered;
     const nativeFiles = seatSkillsStartupFiles(node?.runtime ?? "", seatSkillPathsForNode(this.deps.db, nodeId));
     return { ok: true, files: [...await this.starterStartupFiles(context?.member.starterRef), ...files, ...nativeFiles], guidance: planned.plan.entries.filter(entry => entry.category === "guidance"),
-      actions: resolved.config.startup.actions };
+      actions: resolved.config.startup.actions, warnings: projectionConflictWarnings(planned.plan) };
   };
 
   /** Resolve today's recipe source for inspection without starting or changing the seat. */

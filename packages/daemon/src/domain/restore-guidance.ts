@@ -138,6 +138,15 @@ export function seatGuidance(
   if (!startupCtx || !cwd) return null;
   const targetPath = seatGuidanceFile(startupCtx.runtime, cwd, claudeManagedBlockFile, startupCtx.guidanceFile);
   if (!targetPath) return null;
+  return { targetPath, items: selectedGuidanceItems(startupCtx, exists, readFile) };
+}
+
+/** The blocks a selection actually delivers as managed guidance, shared by repair and fresh deselection. */
+export function selectedGuidanceItems(
+  startupCtx: Pick<NodeStartupSnapshot, "projectionEntries" | "resolvedStartupFiles">,
+  exists: (path: string) => boolean,
+  readFile: (path: string) => string,
+): GuidanceItem[] {
   const items = new Map<string, GuidanceItem>();
   for (const saved of startupCtx.projectionEntries) {
     if (saved.category !== "guidance" || saved.mergeStrategy !== "managed_block") continue;
@@ -167,7 +176,7 @@ export function seatGuidance(
   }
   // A seat's own role goes through send_text, never into a shared file (ADR-0006); the adapters skip it too.
   for (const [id, item] of items) if (isPerSeatRoleGuidance(item.blockId, item.sourcePath)) items.delete(id);
-  return { targetPath, items: [...items.values()] };
+  return [...items.values()];
 }
 
 /** A `send_text` startup file a fresh start delivers to a seat's new conversation. */

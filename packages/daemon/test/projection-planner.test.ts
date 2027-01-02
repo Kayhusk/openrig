@@ -423,7 +423,10 @@ describe("P17 — conflicts surface LOUDLY (never a silent overwrite)", () => {
     };
     assertWiring(src);
     // In-memory omissions must still fail; never mutate production for controls.
-    expect(() => assertWiring(src.replace("resolveTargetPath:", "unwiredTargetPath:"))).toThrow("planProjection call must inject resolveTargetPath");
+    const productionCall = /planResult = planProjection\(\{[\s\S]*?\n\s*\}\);/.exec(src)?.[0];
+    if (!productionCall) throw new Error("Production projection call not found");
+    expect(() => assertWiring(src.replace(productionCall, productionCall.replace("resolveTargetPath:", "unwiredTargetPath:"))))
+      .toThrow("planProjection call must inject resolveTargetPath");
     expect(() => assertWiring(src.replace("projectionConflictWarnings(planResult.plan)", "[]"))).toThrow("conflict warnings must be threaded");
   });
 });

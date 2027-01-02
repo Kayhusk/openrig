@@ -326,17 +326,25 @@ export class RestoreCheckService {
    */
   /** Keep the saved replay diagnosis, and name startup files today's explicit fresh launch would deselect. */
   async checkWithStartupSelection(opts: RestoreCheckOpts, resolve: ResolveStartupSelection) {
+    // Limit profile resolution to --rig; machine-wide status keeps its existing probe work.
+    if (!opts.rig) return this.check(opts);
     const selections = new Map<string, Awaited<ReturnType<typeof inspectStartupSelection>>>();
-    for (const rig of this.deps.listRigs().filter(rig => !opts.rig || rig.name === opts.rig || rig.rigId === opts.rig)) {
-      for (const node of this.deps.getNodeInventory(rig.rigId)) {
-        if (!node.nodeId) continue;
-        const saved = this.deps.getStartupContext(node.nodeId);
-        if (saved.status !== "ok") continue;
-        const selection = await inspectStartupSelection(resolve, rig.rigId, node.nodeId,
-          saved.resolvedStartupFiles as import("./runtime-adapter.js").ResolvedStartupFile[],
-          saved.projectionEntries as import("./projection-planner.js").ProjectionEntry[]);
-        selections.set(node.nodeId, selection);
+    try {
+      for (const rig of this.deps.listRigs().filter(rig => rig.name === opts.rig)) {
+        for (const node of this.deps.getNodeInventory(rig.rigId)) {
+          if (!node.nodeId) continue;
+          const saved = this.deps.getStartupContext(node.nodeId);
+          if (saved.status !== "ok") continue;
+          const selection = await inspectStartupSelection(resolve, rig.rigId, node.nodeId,
+            saved.resolvedStartupFiles as import("./runtime-adapter.js").ResolvedStartupFile[],
+            saved.projectionEntries as import("./projection-planner.js").ProjectionEntry[]);
+          selections.set(node.nodeId, selection);
+        }
       }
+    } catch (err) {
+      return this.buildUnknown([{ check: "probe.error", status: "red",
+        evidence: `Failed to inspect startup selection: ${err instanceof Error ? err.message : String(err)}`,
+        remediation: "Check daemon status", remediationSafe: true }]);
     }
     return new RestoreCheckService({ ...this.deps, startupSelections: selections }).check(opts);
   }
@@ -464,7 +472,7 @@ export class RestoreCheckService {
           ? { ...startupContextCheck.check, status: "yellow", evidence: `${startupContextCheck.check.evidence}. Restore doesn't launch this seat (${leaves}), so this doesn't block a restore.` }
           : startupContextCheck.check;
         rigChecks.push(contextCheck);
-        if (omitReadyDetail) {
+        if (omitReadyDetail && contextCheck.status === "green") {
           // Not emitted (AC-4 token-safe), but counts toward the top-level
           // verdict/readiness/counts (rev1-r2 no-false-ready).
           deferredAssessmentChecks.push(contextCheck);
@@ -1248,7 +1256,7 @@ export class RestoreCheckService {
       return {
         check: {
           check,
-          status: selectionNote ? "yellow" : "green",
+          status: selectionNote || selectionWarnings ? "yellow" : "green",
           evidence: `Startup context present for node ${node.nodeId}; ${detailParts.join("; ")}${selectionNote}${selectionWarnings}`,
           remediation: "",
         },

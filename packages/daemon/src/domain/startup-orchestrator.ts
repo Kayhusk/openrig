@@ -1,4 +1,4 @@
-import { managedBlockRecords, removeDeselectedGuidance } from "./managed-block-records.js";
+import { guidanceFileKey, managedBlockRecords, removeDeselectedGuidance } from "./managed-block-records.js";
 import { TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES, IDENTITY_ONLY_STARTUP_ASK } from "./startup-first-input.js";
 import fs from "node:fs";
 import { currentSessionIdentityAction, isSessionIdentityAction } from "./session-identity-action.js";
@@ -51,7 +51,7 @@ import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, describeSkillRouterFootprint, seatSkill
 import { claudeSideloadOffNotes, persistedActivityHooksSelected, pluginPathsOf, seatCorePluginSelection } from "./claude-core-plugin-env.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode } from "./seat-launch-additions.js";
 import { launchHeldMessagesNotice } from "./outbox-handler.js";
-import { guidanceFileSharedByLink, lstatLinkInfo, claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } from "./restore-guidance.js";
+import { guidanceFileSharedByLink, lstatLinkInfo, claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile, selectedGuidanceItems, readNodeStartupSnapshot } from "./restore-guidance.js";
 import { claudeConversationNeverSaved, seatNativeRecord, type SessionRecap } from "./native-session-history.js";
 import { claudeForkForResume, forkReopenResult, forkUnavailableMessage, recordForkReopen } from "./claude-fork-reopen.js";
 import { buildFreshRecapPacket, recapFromRecord } from "./predecessor-recap-resolver.js";
@@ -732,16 +732,24 @@ export class StartupOrchestrator {
     // RestoreOrchestrator already reconciled Claude's saved activity selection before
     // native resume. OMP keeps its selected plugin manifest. Fresh launches still
     // project empty plans to support removal.
+    if (input.deselectedGuidance?.length && input.adapter.environment) {
+      warnings.push(`guidance_block_deselected_kept: ${input.deselectedGuidance.join(", ")}: removal from a reused environment isn't supported; its existing guidance and staged files may remain`);
+    }
     if (input.deselectedGuidance?.length && !input.adapter.environment) {
       const repositoryGuidance = seatGuidanceFile(input.adapter.runtime, input.binding.cwd ?? input.plan.cwd, input.binding.claudeManagedBlockFile);
       const recorded = input.adapter.runtime !== "claude-code" ? input.binding.guidanceFile : undefined;
-      const target = repositoryGuidance ? (recorded ?? repositoryGuidance) : null;
-      if (target) {
+      // Pi can move new guidance into its seat file while still reading repository AGENTS.md. Clean both old destinations.
+      const targets = repositoryGuidance ? new Set([repositoryGuidance, ...(recorded ? [recorded] : [])]) : new Set<string>();
+      for (const target of targets) {
         const info = lstatLinkInfo(target);
-        const shared = recorded ? guidanceFileSharedByLink(target, lstatLinkInfo) : info?.link || (info?.nlink ?? 1) > 1;
-        if (shared) warnings.push(`guidance_blocks_deselected_kept: ${target} is shared by a link; deselected blocks were left in place`);
-        else removeDeselectedGuidance({ exists: fs.existsSync, readFile: p => fs.readFileSync(p, "utf8"),
-          writeFile: (p, text) => fs.writeFileSync(p, text) }, target, input.deselectedGuidance, managedBlockRecords(this.db), warnings);
+        const shared = target === recorded ? guidanceFileSharedByLink(target, lstatLinkInfo) : info?.link || (info?.nlink ?? 1) > 1;
+        if (shared) warnings.push(`guidance_block_deselected_kept: ${target} is shared by a link; deselected blocks were left in place`);
+        else {
+          const protectedIds = this.guidanceSelectedByOtherSeats(input.nodeId, target, input.deselectedGuidance, warnings);
+          removeDeselectedGuidance({ exists: fs.existsSync, readFile: p => fs.readFileSync(p, "utf8"),
+            writeFile: (p, text) => fs.writeFileSync(p, text) }, target,
+            input.deselectedGuidance.filter(id => !protectedIds.has(id)), managedBlockRecords(this.db), warnings);
+        }
       }
     }
     let projectionPlan = input.plan;
@@ -1888,6 +1896,34 @@ export class StartupOrchestrator {
     }
 
     return errors.length > 0 ? { ok: false, errors } : { ok: true };
+  }
+
+  /** Another seat's saved guidance remains selected even while that seat is stopped. */
+  private guidanceSelectedByOtherSeats(nodeId: string, target: string, deselected: readonly string[], warnings: string[]): Set<string> {
+    const selected = new Set<string>();
+    try {
+      const rows = this.db.prepare(`
+        SELECT n.id, c.runtime, c.guidance_file AS guidanceFile, r.claude_managed_block_file AS claudeFile, COALESCE(
+          (SELECT s.launched_cwd FROM sessions s WHERE s.node_id = n.id ORDER BY s.created_at DESC, s.id DESC LIMIT 1), n.cwd) AS cwd
+        FROM nodes n JOIN rigs r ON r.id = n.rig_id JOIN node_startup_context c ON c.node_id = n.id
+        WHERE n.id <> ? AND r.archived_at IS NULL
+      `).all(nodeId) as Array<{ id: string; runtime: string; guidanceFile: string | null; claudeFile: string | null; cwd: string | null }>;
+      const targetKey = guidanceFileKey(target);
+      for (const row of rows) {
+        const otherTarget = row.cwd ? seatGuidanceFile(row.runtime, row.cwd, row.claudeFile, row.guidanceFile) : null;
+        if (!otherTarget || guidanceFileKey(otherTarget) !== targetKey) continue;
+        const startup = readNodeStartupSnapshot(this.db, row.id);
+        if (!startup) continue;
+        for (const item of selectedGuidanceItems(startup, fs.existsSync, file => fs.readFileSync(file, "utf8"))) {
+          if (deselected.includes(item.blockId)) selected.add(item.blockId);
+        }
+      }
+      for (const id of selected) warnings.push(`guidance_block_deselected_kept: ${target}: ${id} is still selected by another seat sharing this file; left in place`);
+    } catch {
+      warnings.push(`guidance_block_deselected_kept: ${target}: another seat's selection could not be checked; deselected blocks were left in place`);
+      return new Set(deselected);
+    }
+    return selected;
   }
 
   private extractSessionIdentityAction(

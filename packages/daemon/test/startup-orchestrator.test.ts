@@ -647,6 +647,74 @@ describe("StartupOrchestrator", () => {
     });
   });
 
+  it.each(["claude-code", "codex", "pi"])("keeps deselected guidance selected by another seat sharing %s's file", async runtime => {
+    const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "shared-guidance-selection-"));
+    try {
+      const target = nodePath.join(root, runtime === "claude-code" ? "CLAUDE.md" : "AGENTS.md");
+      const text = `owner\n${managedBlockText("old.md", "body")}\nafter`;
+      nodeFs.writeFileSync(target, text); managedBlockRecords(db).set(target, "old.md", "body");
+      const seed = seedSession();
+      const other = rigRepo.addNode(seed.rigId, "other", { runtime, cwd: root });
+      const otherFile = { path: "old.md", absolutePath: nodePath.join(root, "old.md"), ownerRoot: root,
+        deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start", "restore"] };
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, '[]', ?)")
+        .run(other.id, JSON.stringify([otherFile]), runtime);
+      const result = await createOrchestrator().startNode(makeInput(seed, { adapter: mockAdapter({ runtime }),
+        binding: { ...makeBinding(), cwd: root }, deselectedGuidance: ["old.md"] }));
+      expect(nodeFs.readFileSync(target, "utf8")).toBe(text);
+      expect(result.warnings).toContainEqual(expect.stringContaining("guidance_block_deselected_kept:"));
+      expect(result.warnings).toContainEqual(expect.stringContaining("another seat"));
+    } finally { nodeFs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each(["different-file", "text-only", "different-block", "archived", "projected"] as const)("shared guidance protects only another seat's actual selection: %s", async mode => {
+    const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "shared-guidance-scope-"));
+    try {
+      const target = nodePath.join(root, "CLAUDE.md"), body = "body";
+      const text = `before\n${managedBlockText("old.md", body)}\nafter`;
+      nodeFs.writeFileSync(target, text); managedBlockRecords(db).set(target, "old.md", body);
+      const seed = seedSession();
+      const otherRig = rigRepo.createRig("sibling");
+      if (mode === "archived") db.prepare("UPDATE rigs SET archived_at=? WHERE id=?").run(new Date().toISOString(), otherRig.id);
+      const other = rigRepo.addNode(otherRig.id, "reader", { runtime: "claude-code", cwd: mode === "different-file" ? nodePath.join(root, "elsewhere") : root });
+      const entry = { category: "guidance", mergeStrategy: "managed_block", effectiveId: "old.md", absolutePath: nodePath.join(root, "old.md"), sourcePath: root };
+      const file = { path: mode === "different-block" ? "other.md" : "old.md", absolutePath: entry.absolutePath, ownerRoot: root,
+        deliveryHint: mode === "text-only" ? "send_text" : "guidance_merge", required: true, appliesOn: ["fresh_start"] };
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, '[]', 'claude-code')")
+        .run(other.id, JSON.stringify(mode === "projected" ? [entry] : []), JSON.stringify(mode === "projected" ? [] : [file]));
+      await createOrchestrator().startNode(makeInput(seed, { binding: { ...makeBinding(), cwd: root }, deselectedGuidance: ["old.md"] }));
+      expect(nodeFs.readFileSync(target, "utf8")).toBe(mode === "projected" ? text : "before\n\nafter");
+    } finally { nodeFs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("removes deselected Pi guidance from the repository as well as its newly selected seat file", async () => {
+    const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "pi-guidance-target-"));
+    try {
+      const repository = nodePath.join(root, "AGENTS.md"), recorded = nodePath.join(root, "agent", "AGENTS.md");
+      nodeFs.mkdirSync(nodePath.dirname(recorded));
+      for (const target of [repository, recorded]) {
+        nodeFs.writeFileSync(target, `before\n${managedBlockText("old.md", "body")}\nafter`);
+        managedBlockRecords(db).set(target, "old.md", "body");
+      }
+      const seed = seedSession();
+      const adapter = mockAdapter({ runtime: "pi", guidanceFileFor: () => ({ file: recorded }) });
+      await createOrchestrator().startNode(makeInput(seed, { adapter, binding: { ...makeBinding(), cwd: root }, deselectedGuidance: ["old.md"] }));
+      expect(nodeFs.readFileSync(repository, "utf8")).toBe("before\n\nafter");
+      expect(nodeFs.readFileSync(recorded, "utf8")).toBe("before\n\nafter");
+    } finally { nodeFs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("warns instead of silently keeping deselected guidance in a reused environment", async () => {
+    const seed = seedSession();
+    const adapter = mockAdapter({ environment: { protocolVersion: 1, create: vi.fn(), attach: vi.fn(), project: vi.fn(), validate: vi.fn(), forNode: () => null },
+      preflightEnvironmentStartup: vi.fn(async () => {}),
+      prepareEnvironmentStartup: vi.fn(async () => ({ delivered: 0, failed: [] })) });
+    const result = await createOrchestrator().startNode(makeInput(seed, { adapter, skipHarnessLaunch: true, deselectedGuidance: ["old.md"] }));
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(result.warnings ?? []).toContainEqual(expect.stringContaining("guidance_block_deselected_kept:"));
+    expect(result.warnings ?? []).toContainEqual(expect.stringContaining("old.md"));
+  });
+
   it.each(["linked-workspace", "terminal", "community"])("deselected cleanup respects actual runtime target: %s", async mode => {
     const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "deselected-target-"));
     try {

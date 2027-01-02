@@ -9,12 +9,28 @@ import type { ResolvedStartupFile } from "../src/domain/runtime-adapter.js";
 const file = (path: string): ResolvedStartupFile => ({ path, absolutePath: `/spec/${path}`, ownerRoot: "/spec",
   deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start", "restore"] });
 const entry = (id: string, category: ProjectionEntry["category"] = "guidance"): ProjectionEntry => ({ category,
-  effectiveId: id, absolutePath: `/spec/${id}`, sourceSpec: "agent", sourcePath: "/spec", resourcePath: id, classification: "safe_projection" });
+  mergeStrategy: "managed_block", effectiveId: id, absolutePath: `/spec/${id}`, sourceSpec: "agent", sourcePath: "/spec", resourcePath: id, classification: "safe_projection" });
 const plan = (entries: ProjectionEntry[]): ProjectionPlan => ({ runtime: "codex", cwd: "/seat", entries,
   startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] });
 const identity = { type: "send_text", value: "native identity", phase: "after_ready", appliesOn: ["fresh_start"], idempotent: true, builtin: "session_identity" } as const;
 
 describe("explicit fresh startup selection", () => {
+  it("deselects a managed block when the same startup path switches to text", async () => {
+    const saved = { plan: plan([]), resolvedStartupFiles: [file("same.md")], startupActions: [] };
+    const out = await refreshStartupSelection(saved,
+      async () => ({ ok: true, files: [{ ...file("same.md"), deliveryHint: "send_text" }], guidance: [], actions: [] }), "r", "n", []);
+    expect(out.deselectedGuidance).toEqual(["same.md"]);
+    expect(out.selection.removed).toEqual([]);
+  });
+
+  it("keeps a block still selected by a managed guidance projection", async () => {
+    const saved = { plan: plan([]), resolvedStartupFiles: [file("same.md")], startupActions: [] };
+    const out = await refreshStartupSelection(saved,
+      async () => ({ ok: true, files: [{ ...file("same.md"), deliveryHint: "send_text" }],
+        guidance: [{ ...entry("same.md"), mergeStrategy: "managed_block" }], actions: [] }), "r", "n", []);
+    expect(out.deselectedGuidance).toEqual([]);
+  });
+
   it("keeps saved skills, native resources and identity while replacing authored files, role and actions", async () => {
     const saved = { plan: plan([entry("old-role"), entry("skill", "skill"), entry("native", "runtime_resource")]),
       resolvedStartupFiles: [file("old.md")], startupActions: [{ ...identity, builtin: undefined, value: "old" }, { ...identity, appliesOn: [...identity.appliesOn] }] };
@@ -24,7 +40,7 @@ describe("explicit fresh startup selection", () => {
     expect(out.plan.entries.map(e => e.effectiveId)).toEqual(["skill", "native", "new-role"]);
     expect(out.startupActions.map(a => a.value)).toEqual(["new", "native identity"]);
     expect(out.selection).toEqual({ source: "current", added: ["/spec/new.md", "/spec/new-role"], removed: ["/spec/old.md", "/spec/old-role"] });
-    expect(out.deselectedGuidance).toEqual(["old.md", "old-role"]);
+    expect(out.deselectedGuidance).toEqual(["old-role", "old.md"]);
     expect(saved).toEqual(before);
     expect(warnings).toEqual([]);
   });
@@ -62,6 +78,18 @@ describe("explicit fresh startup selection", () => {
 });
 
 describe("deselected managed guidance", () => {
+  it("unions nested removal ranges without cutting the owner's following text", () => {
+    const inner = managedBlockText("inner.md", "inner body");
+    const outer = managedBlockText("outer.md", `outer body\n${inner}\nouter tail`);
+    const before = `owner before\n${outer}\nowner after: must remain whole`;
+    let text = before;
+    const hashes = new Map([["inner.md", managedBlockBodyHash("inner body")],
+      ["outer.md", managedBlockBodyHash(`outer body\n${inner}\nouter tail`)]]);
+    removeDeselectedGuidance({ exists: () => true, readFile: () => text, writeFile: (_, value) => { text = value; } },
+      "/seat/AGENTS.md", ["outer.md", "inner.md"], { get: (_, id) => hashes.get(id), set: () => {} }, []);
+    expect(text).toBe("owner before\n\nowner after: must remain whole");
+  });
+
   it.each(["written", "edited", "unrecorded", "unreadable", "damaged"])("removes only confirmed writes: %s", mode => {
     const body = mode === "edited" ? "edited by person" : "written by OpenRig";
     const block = mode === "damaged" ? "<!-- BEGIN OpenRig MANAGED BLOCK: old.md -->\nbroken" : managedBlockText("old.md", body);

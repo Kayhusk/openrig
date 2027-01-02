@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import { selectedGuidanceItems } from "./restore-guidance.js";
 import { isSessionIdentityAction } from "./session-identity-action.js";
 import type { ProjectionEntry, ProjectionPlan } from "./projection-planner.js";
 import type { ResolvedStartupFile } from "./runtime-adapter.js";
@@ -6,7 +8,7 @@ import { isBuiltinStartupFile, reanchorBuiltinStartupFile, reanchorShippedProjec
 
 /** Today's startup selection, resolved through the launch recipe without changing seat choices. */
 export type ResolveStartupSelection = (rigId: string, nodeId: string) => Promise<
-  { ok: true; files: ResolvedStartupFile[]; guidance: ProjectionEntry[]; actions: StartupAction[] }
+  { ok: true; files: ResolvedStartupFile[]; guidance: ProjectionEntry[]; actions: StartupAction[]; warnings?: string[] }
   | { ok: false; reason: string }
 >;
 
@@ -33,6 +35,7 @@ export async function refreshStartupSelection(saved: StartupSelectionInputs, res
     warnings.push(`Today's startup selection couldn't be resolved (${current.reason}); using the saved startup files, actions and guidance.`);
     return unchanged;
   }
+  warnings.push(...(current.warnings ?? []));
   const savedFiles = saved.resolvedStartupFiles.map(file => reanchorBuiltinStartupFile(file));
   const savedEntries = saved.plan.entries.map(entry => reanchorShippedProjectionEntry(entry));
   const files = withContextEntryFloor([...current.files]);
@@ -45,11 +48,12 @@ export async function refreshStartupSelection(saved: StartupSelectionInputs, res
     ...fs.map(file => file.absolutePath), ...es.filter(entry => entry.category === "guidance").map(entry => entry.absolutePath),
   ])];
   const before = paths(savedFiles, savedEntries), after = paths(files, entries);
-  const selectedIds = new Set([...files.map(file => file.path), ...current.guidance.map(entry => entry.effectiveId)]);
-  const deselectedGuidance = [...new Set([
-    ...saved.resolvedStartupFiles.map(file => file.path),
-    ...saved.plan.entries.filter(entry => entry.category === "guidance").map(entry => entry.effectiveId),
-  ])].filter(id => !selectedIds.has(id));
+  // Use the same classification as guidance repair: a path delivered as text or a skill no longer selects its block.
+  const guidanceIds = (fsFiles: ResolvedStartupFile[], projectionEntries: ProjectionEntry[]) => selectedGuidanceItems({
+    resolvedStartupFiles: fsFiles, projectionEntries,
+  }, fs.existsSync, path => fs.readFileSync(path, "utf8")).map(item => item.blockId);
+  const selectedIds = new Set(guidanceIds(files, current.guidance));
+  const deselectedGuidance = guidanceIds(savedFiles, savedEntries).filter(id => !selectedIds.has(id));
   return {
     plan: { ...saved.plan, entries, startup: { files, actions } },
     resolvedStartupFiles: files, startupActions: actions, deselectedGuidance,

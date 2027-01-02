@@ -180,8 +180,15 @@ export function removeDeselectedGuidance(files: ManagedBlockMergeFsOps, targetPa
       }
       if (kept) warnings.push(`guidance_block_deselected_kept: ${targetPath}: ${id} is no longer selected, but its block was edited or its write cannot be confirmed; left in place`);
     }
+    // Offsets refer to the original string. Nested/overlapping blocks must be one edit, or the second slice can cut owner text.
+    const ranges: Array<{ start: number; end: number }> = [];
+    for (const edit of edits.sort((a, b) => a.start - b.start)) {
+      const previous = ranges.at(-1);
+      if (previous && edit.start <= previous.end) previous.end = Math.max(previous.end, edit.end);
+      else ranges.push({ start: edit.start, end: edit.end });
+    }
     let result = original;
-    for (const edit of edits.sort((a, b) => b.start - a.start)) result = result.slice(0, edit.start) + result.slice(edit.end);
+    for (const edit of ranges.reverse()) result = result.slice(0, edit.start) + result.slice(edit.end);
     if (result !== original) files.writeFile(targetPath, result);
   } catch {
     warnings.push(`guidance_blocks_deselected_not_removed: ${targetPath}: couldn't inspect or remove deselected guidance; left in place`);

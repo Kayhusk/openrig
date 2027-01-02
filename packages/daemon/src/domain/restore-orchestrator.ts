@@ -50,7 +50,7 @@ import { observeClaudeDelivery, observeClaudeResumeLaunch, processArgv, verifyCl
 import type { NodeBinding } from "./runtime-adapter.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry, withContextEntryFloor } from "./builtin-startup-files.js";
-import { absentGuidanceBlocks, applySeatSkillsLineRule, seatGuidance, restoreMissingGuidance, missingGuidanceBlocks, guidanceFileSharedByLink, lstatLinkInfo, locatedGuidanceContext } from "./restore-guidance.js";
+import { readNodeStartupSnapshot, absentGuidanceBlocks, applySeatSkillsLineRule, seatGuidance, restoreMissingGuidance, missingGuidanceBlocks, guidanceFileSharedByLink, lstatLinkInfo, locatedGuidanceContext } from "./restore-guidance.js";
 import { decideManagedBlock, managedBlockRecords } from "./managed-block-records.js";
 import type { DesiredClaudeActivityHooks } from "./desired-claude-activity-hooks.js";
 import { readFootprintAnswer } from "./footprint-choice.js";
@@ -2587,7 +2587,7 @@ export class RestoreOrchestrator {
         + (givenStartedIn && givenStartedIn !== givenMissing ? `, so it started in ${givenStartedIn}. ` : ". ") + launchElsewhere);
     }
     // Saved inputs stay keyed by the snapshot; the result names the seat that the launcher actually registered.
-    const checked = { ...this.checkRestoredGuidance(restored, entry.node, rigId, data, warnings), nodeId: launchResult.session.nodeId,
+    const checked = { ...this.checkRestoredGuidance(restored, entry.node, rigId, data, warnings, freshRequested ? launchResult.session.nodeId : undefined), nodeId: launchResult.session.nodeId,
       ...(launchResult.session.nodeId !== node.id ? { intendedNodeId: node.id } : {}),
       ...(activityHookGaps.length > 0 ? { restoreGaps: activityHookGaps } : {}),
       ...(keptPane ? { launchStarted: true as const } : {}),
@@ -2769,6 +2769,7 @@ export class RestoreOrchestrator {
     rigId: string,
     data: SnapshotData,
     warnings?: string[],
+    freshNodeId?: string,
   ): RestoreNodeResult {
     const launchCarried = this.launchGuidanceBlocks.get(node.id);
     this.launchGuidanceBlocks.delete(node.id);
@@ -2785,7 +2786,9 @@ export class RestoreOrchestrator {
       // written into the daemon's own working directory.
       guidanceCwd = node.cwd
         ?? this.rigRepo.getRig(rigId)?.nodes.find(current => current.logicalId === node.logicalId)?.cwd;
-      guidance = seatGuidance(data.nodeStartupContext?.[node.id] ?? null, guidanceCwd,
+      // An explicitly fresh launch saved today's actual delivery. The old snapshot still governs exact resumes only.
+      const startup = freshNodeId ? readNodeStartupSnapshot(this.db, freshNodeId) : data.nodeStartupContext?.[node.id] ?? null;
+      guidance = seatGuidance(startup, guidanceCwd,
         this.rigRepo.getRigClaudeManagedBlockFile(rigId), existsSync, (path) => readFileSync(path, "utf-8"));
     } catch (err) {
       warnings?.push(`Restore: ${node.logicalId}: could not check its guidance: ${(err as Error).message}`);
