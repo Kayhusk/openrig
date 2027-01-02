@@ -32,6 +32,7 @@ import { termConnection, frameFor } from "./term-socket.mjs";
 import { pageQuery, searchQuery, forwardQuery } from "./machine-seat.mjs";   // a page back's (a search's, a page forward's) query, the same for this machine's agents and another's
 import { base64Of, sendablePicture, picturesOf, picturePaths, withPictures, pendingTpl, shownTpl, PIC_WORDS, PICTURES_MAX, fitForNetwork, PICTURE_ALONE, recordedWords, imageTokens, PATH_ROOM, bindPictureRecords, insertPastedText } from "./pictures.mjs";   // pictures sent with a message
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
+import { announceOutput, sendInsertedText } from "./screen-reader.mjs";
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { toldView } from "./told.mjs";   // the What it was told tab
@@ -1012,6 +1013,8 @@ export function boundaryWords(n, current, t) {
 }
 /** A network message's picture: sent without it (an older Core), too big to make fit, or more than one. */
 const NET_PICTURE_NOT_SENT = "Sent, without the picture: this machine's OpenRig doesn't send pictures to the network yet.";
+const NET_PICTURE_REFUSED = "Sent, without the picture: the network didn't take it.";
+const NET_PICTURE_UNKNOWN = "Sent. Whether the picture went with it isn't known.";
 const NET_PICTURE_TOO_BIG = "That picture can't be made small enough to send (2 MB). Try a smaller one.";
 const NET_ONE_PICTURE = "One picture goes with a network message; the first one is kept.";
 /** A network send Core saved under one id while the hub didn't confirm it (status words, pinned by two tests). */
@@ -2395,6 +2398,9 @@ export { herdrOpenBody };
 export const TWORDS = Object.freeze({
   wide: "Wider than this window: scroll sideways",
   live: "Live", watch: "Watch", type: "Type", mode: "Mode", noType: "Typing isn't available on this machine",
+  more: "Terminal options", screenReaderOn: "Turn on screen reader mode", screenReaderOff: "Turn off screen reader mode",
+  screenReaderNote: "Lets a screen reader read this terminal's output. It can be noisy.",
+  screenReaderIsOn: "Screen reader mode is on.", screenReaderIsOff: "Screen reader mode is off.",
   started: (/** @type {string} */ t) => `started ${t}`,
   typing: (/** @type {string} */ name) => `You're typing into ${name}'s terminal.`,   // keys go straight to its terminal, so not 'typing to' (that reads like Talk)
   // At a prompt, Claude Code keeps its message box active under the choices: a number typed there goes into the box, not the choice
@@ -2525,7 +2531,7 @@ export async function termModeInto(slot, ctx, signal) {
     await change("talk", b);
   };
 }
-export async function terminal(el, a, ctx, signal, needs = null, paired = null) {
+export async function terminal(el, a, ctx, signal, needs = null, paired = null, remount = /** @type {(() => void) | null} */ (null)) {
   // The open terminal keeps itself current (its socket). A shell redraw would reconnect it and lose its scrollback (#5340).
   ctx.live?.();
   const infoPath = paired?.info ?? `/api/studio/agents/${encodeURIComponent(a.id)}/terminal`;
@@ -2534,7 +2540,10 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const pairedKey = paired ? `${paired.info}` : "", typedNow = paired?.typed === true;
   // A manual retry remounts in Watch (the flag cleared), re-reads the roster and terminal info, then opens a fresh socket only if the host
   // allows it.
-  const retryPaired = () => { pairedTyping.delete(pairedKey); pairedTypeChosen(""); forgetMachines(); ctx.go(location.pathname + location.search, { replace: true }); };
+  // Where the view is mounted by someone else (the agent sidebar's drawer, which the page's redraw keeps as it is), remount asks it to mount
+  // the view again; otherwise the page's own redraw does.
+  const again = () => (remount ? remount() : ctx.go(location.pathname + location.search, { replace: true }));
+  const retryPaired = () => { pairedTyping.delete(pairedKey); pairedTypeChosen(""); forgetMachines(); again(); };
   // The tab used to say "isn't available here" for ~4 s, then drew the terminal. The answer carries the live screen and the socket
   // address, so it's always read fresh (never the read cache's earlier copy, which also remounted the terminal when the read behind it
   // differed), and the tab says it's connecting until it comes.
@@ -2550,9 +2559,17 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   // No shell on this machine, and the agent has dropped to its shell (typing "gone"): Watch only too, with Restart above (the stopped line).
   const typingOff = r.type === false && ((!!paired && (r.typing === "off" || r.typing === "unknown")) || r.typing === "gone" || (!paired && r.typing === "unknown"));
   const mode = !r.ws || typingOff ? "watch" : paired ? (typedNow ? "type" : "watch") : ctx.store.get("termMode", "watch");
-  const choose = (/** @type {string} */ m) => { if (paired) pairedTypeChosen(m === "type" ? pairedKey : ""); else ctx.store.set("termMode", m); ctx.go(location.pathname + location.search, { replace: true }); };
+  const choose = (/** @type {string} */ m) => { if (paired) pairedTypeChosen(m === "type" ? pairedKey : ""); else ctx.store.set("termMode", m); again(); };
+  // "…": the options few people need, unseen until the keyboard reaches it (studio.css .v2a-tmore) or one of them is on (data-on).
+  // Screen reader mode is kept in this browser for every agent's terminal. Without a socket the output is plain text already.
+  let screenReader = kept(ctx).get("screenReader", false) === true, applyScreenReader = () => {}, screenReaderSaid = "";
+  const drawMore = () => { const at = el.querySelector("#tmore"); if (at) render(html`<or-menu label=${TWORDS.more}><details class="or-menu left"><summary aria-label=${TWORDS.more} title=${TWORDS.more}><or-icon name="more" size="18"></or-icon></summary><div class="or-menu-panel" role="menu"><button role="menuitem" type="button" data-sr-mode @click=${flipScreenReader}>${screenReader ? TWORDS.screenReaderOff : TWORDS.screenReaderOn}<small>${TWORDS.screenReaderNote}</small></button></div></details></or-menu><span class="vh" role="status">${screenReaderSaid}</span>`, at); at?.toggleAttribute("data-on", screenReader); };
+  const flipScreenReader = () => {
+    screenReader = !screenReader; screenReaderSaid = screenReader ? TWORDS.screenReaderIsOn : TWORDS.screenReaderIsOff; kept(ctx).set("screenReader", screenReader); applyScreenReader(); drawMore();
+    el.querySelector("#tmore summary")?.focus();   // the menu closes on a choice and would drop the focus
+  };
   // The LIVE line (its own render root, #tlive) and Watch | Type as the kit's segmented control.
-  const bar = html`<div class="row sb v2a-termbar"><span class="v2a-live" id="tlive"></span>${paired ? nothing : html`<span class="lab lab2" id="tmode" data-term-mode></span>`}<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
+  const bar = html`<div class="row sb v2a-termbar"><span class="v2a-live" id="tlive"></span>${r.ws ? html`<span class="v2a-tmore" id="tmore"></span>` : nothing}${paired ? nothing : html`<span class="lab lab2" id="tmode" data-term-mode></span>`}<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
   // The view takes the agent's real pane size (the host reads it from tmux); unknown, Core's canonical 90 columns, said plainly.
   const known = geometryOf(r.geometry), size = known ?? FALLBACK_GEOMETRY;
   const sizeNote = known ? nothing : html`<span class="lab lab2" id="tsz" style="margin-left:auto">${a.name}'s terminal size isn't known, so it's shown ${size.cols} columns wide.</span>`;
@@ -2563,6 +2580,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const idle = () => termLine(a, { typing: mode === "type", canType: !!r.ws && !typingOff, ref });
   render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span class="v2a-watching"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tleave" hidden> ${TWORDS.leave}</span></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div></div>`, mount(el));
   el.querySelectorAll("[data-wm]").forEach((b) => b.onclick = () => choose(String(b.dataset.wm)));
+  drawMore();
   const tv = el.querySelector("#tv"), tl = el.querySelector("#tl");
   // The LIVE line and the footer follow Core's state (a prompt answered: never 'waiting' after the answer) and Needs you's ref. The footer
   // is the connection's line too (Connecting…): it's redrawn only while the connection is open (linked below). The LIVE line says LIVE only
@@ -2624,6 +2642,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         if (e.type === "keydown") { e.preventDefault(); el.querySelector('[data-wm="type"]').focus(); }
         return false;
       });
+      sendInsertedText(term);
     }
     // xterm draws each row a whole number of pixels tall, so the drawn screen can come out taller than the fit's estimate (on a real
     // box, 1280x720: 15.25 px drew 18 px rows, 432 px in a 401 px box, and Claude Code's prompt row fell out of view). So measure what was
@@ -2656,6 +2675,12 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       fitBox = { w: tv.clientWidth, h: tv.clientHeight, at: Date.now() };
     };
     term.onCursorMove(keepCursor);
+    // xterm takes this while it runs, so switching never reconnects the terminal or loses its scrollback.
+    applyScreenReader = () => {
+      term.options.screenReaderMode = screenReader;
+      if (screenReader) announceOutput(term);
+    };
+    applyScreenReader();
     // xterm's real row height for this font, measured once it has drawn, then the fit again with it.
     const drawn = tv.querySelector(".xterm-rows")?.getBoundingClientRect().height;
     if (drawn > 0) rowRatio = drawn / term.rows / term.options.fontSize;
@@ -2692,7 +2717,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         const t = await ctx.api(typingAt, { signal, fresh: true }).catch(() => null);
         if (signal.aborted) return;
         const said = t?.typing ?? (paired ? null : "unknown");
-        if (typingRedraws(said, unsure)) { if (paired) pairedTypeChosen(""); ctx.go(location.pathname + location.search, { replace: true }); return; }
+        if (typingRedraws(said, unsure)) { if (paired) pairedTypeChosen(""); again(); return; }
       }
       typeTimer = setTimeout(recheckTyping, typingEvery);
     };
@@ -2718,7 +2743,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         if (f.kind === "front") {
           // An agent that quit: the page reads Stopped, with Restart (drawn again once, when that's news); back again, it reads as Core says.
           const quit = f.shell && (f.why === "quit" || agentSeat);
-          if (quit !== quitAgents.has(a.id)) { if (quit) quitAgents.add(a.id); else quitAgents.delete(a.id); if (!paired) { ctx.go(location.pathname + location.search, { replace: true }); return; } }
+          if (quit !== quitAgents.has(a.id)) { if (quit) quitAgents.add(a.id); else quitAgents.delete(a.id); if (!paired) { again(); return; } }
           frontLine = f.shell ? (quit ? TMODE.quitLine : f.line) : null;
           if (open) { clearTimeout(talkTimer); talkTimer = null; showFront(); }
           return;
@@ -2920,8 +2945,15 @@ export function netWorkTitle(q) {
 }
 
 const networkSends = new Map();
-/** Under the box, for an agent the roster says is disconnected: the hub's own sentence when it gives one, else ours; "" when connected. @param {any} a @param {string} name */
-export const offlineLine = (a, name) => (a?.connection === "disconnected" ? (typeof a.unavailable === "string" && a.unavailable ? a.unavailable : NWORDS.waitsForReconnect(name)) : "");
+/** Under the box, for an agent the roster says is disconnected: held offline by a person on the network (row.hold), Studio's own words; else
+ *  the hub's own sentence when it gives one, else ours; "" when connected. @param {any} a @param {string} name */
+export const offlineLine = (a, name) => (a?.connection !== "disconnected" ? "" : a.hold && typeof a.hold === "object" ? NWORDS.held(name)
+  : typeof a.unavailable === "string" && a.unavailable ? a.unavailable : NWORDS.waitsForReconnect(name));
+/** Whether this host can bring a held network agent back (its row lists "reconnect" in actions: the host fills it only where the POST works).
+ *  @param {any} a */
+export const canReconnect = (a) => a?.connection === "disconnected" && Array.isArray(a?.actions) && a.actions.includes("reconnect");
+/** The rig address a computer's agent reconnects by (its pod-seat@rig, without the host). @param {unknown} address */
+export const rigSeatOf = (address) => String(address ?? "").split("@").slice(0, 2).join("@");
 /** Whether the request a composer sent has an outcome now (answered, failed or withdrawn), so its "Waiting" can go. @param {any} requests @param {string} id */
 export const requestsEnded = (requests, id) => Array.isArray(requests) && requests.some((q) => q?.id === id && ["done", "failed", "canceled"].includes(q.state));
 /**
@@ -3047,21 +3079,84 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // By its address (?view=agents&agent=<address>), the key both apps know it by: never a slug.
   const netPage = ctx.cloud?.site ? { url: `${ctx.cloud.site}/account${ctx.cloud.net ? `?n=${encodeURIComponent(ctx.cloud.net)}` : ""}` } : null;
   const back = networkAgentLink({ network: netPage, seat: a.address ?? "", label: NWORDS.onOpenrig, section: tab });
+  // Reconnect: a network agent held offline that this host can bring back (row.actions). One press lifts the hold; its computer's next
+  // connect brings it back with its history, so the page says what to paste there, and re-reads the roster now (the chip follows it; never
+  // "connected" before the roster says so). Both buttons (head, under the box) are the same action.
+  // The agent as the roster has it now (followRoster keeps it current; null while the roster leaves it out): Reconnect's answer names its
+  // address and owner from it.
+  let current = /** @type {any} */ (a);
+  // Each successful press moves it on: a roster read begun before the press never shows or hides the buttons after it (its row predates
+  // the lifted hold, so it would offer Reconnect again and a second press could post twice).
+  let reconnectGen = 0;
+  // After a successful press the words say how it comes back, from the roster's latest row: a rename after the press redraws them at the
+  // new address, as the page's head follows it (CodeRabbit 12-29).
+  let backSaid = false;
+  const sayBack = (/** @type {any} */ row) => {
+    const owner = row.owner?.role === "member" && typeof row.owner?.label === "string" ? row.owner.label : "";
+    const seat = rigSeatOf(row.address), shown = netName(row);
+    for (const said of el.querySelectorAll("[data-net-reconnect-said]")) { said.hidden = false; render(seat ? html`<span>${NWORDS.bringBack(shown, owner)}</span> <code class="mono" data-net-bring-back>${NWORDS.bringBackPaste(shown, seat)}</code>` : html`${NWORDS.comesBack(shown)}`, /** @type {HTMLElement} */ (said)); }
+  };
+  // The page's shared roster read in flight when a press succeeded: a follow begun after the press that joins it (another reader, such as the
+  // sidebar, started it before the press) gets that read's pre-press row, so it never shows or hides the buttons either (CodeRabbit 12-29).
+  let preFlight = /** @type {Promise<any> | null} */ (null);
+  const pressReconnect = async () => {
+    // An agent the roster no longer lists has nothing to reconnect (its buttons are hidden; this guards a press already on its way).
+    if (!current) return;
+    const pressed = current;
+    // The answer shows beside each button (the head's and the box's), so a press under the box never answers off screen.
+    const btns = [...el.querySelectorAll("[data-net-reconnect]")], saids = [...el.querySelectorAll("[data-net-reconnect-said]")];
+    for (const b of btns) { b.disabled = true; b.textContent = NWORDS.reconnecting; }
+    const r = await ctx.api(`/api/studio/network/${encodeURIComponent(id)}/reconnect`, { method: "POST", body: {} });
+    if (signal.aborted) return;
+    if (r?.ok === true) {
+      reconnectGen += 1;
+      // From now on no read from before the press counts: the one in flight is marked (a read only goes out once the cached answer is past
+      // its age, so there's no fresh cached answer to reuse meanwhile; the wait below drops the cache after it).
+      preFlight = netShared.get(ctx.api)?.flight ?? null;
+      // As the roster has the agent once the press is answered (renamed or re-owned while it was pending, or since the page opened), never
+      // the row the page opened with. Another member's agent comes back from their computer: the words say who runs the command.
+      // Ready again, and hidden until the roster offers Reconnect (a second hold in the same visit brings them back).
+      for (const b of btns) { b.disabled = false; b.textContent = NWORDS.reconnect; b.hidden = true; }
+      backSaid = true; sayBack(current ?? pressed);
+      // A read already in flight began before the press: wait it out, then drop the cache, so the re-read starts after the hold lifted.
+      const shared = netShared.get(ctx.api); if (shared?.flight) await shared.flight.catch(() => {}); if (signal.aborted) return;
+      if (shared) shared.at = 0;
+      await followRoster().catch(() => {});
+    } else {
+      // Ready to retry where the roster still offers it: a read while the press was pending may have stopped offering it, and the disabled
+      // buttons skipped that read (CodeRabbit 12-29), so the latest row decides now.
+      for (const b of btns) { b.disabled = false; b.textContent = NWORDS.reconnect; b.hidden = !(current && canReconnect(current)); }
+      backSaid = false;
+      for (const said of saids) { said.hidden = false; render(html`${NWORDS.reconnectFailed(String(r?.why ?? ""))}`, said); }
+    }
+  };
+  // Always drawn, hidden until the roster offers it: a page opened before the hold still shows Reconnect when a later read offers it.
+  const reconnectTpl = (/** @type {string} */ where, /** @type {boolean} */ offered) => html`<button class="or-btn small" type="button" data-net-reconnect=${where} ?hidden=${!offered} @click=${pressReconnect}>${NWORDS.reconnect}</button>`;
   // The page names the agent by its address (data-agent-page; its state stays keyed by its id), and its head shows the address under the
   // title, muted monospace.
-  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}</div>${back ? html`<div class="v2a-actions">${trusted(back)}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
+  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}<p class="v2a-note" role="status" data-net-reconnect-said hidden></p></div>${html`<div class="v2a-actions">${reconnectTpl("head", canReconnect(a))}${back ? trusted(back) : nothing}</div>`}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
   // The page follows the roster while it's open, on every tab: the head's stale note and state chip ("Disconnected" stayed 80 s after the
   // agent reconnected and answered) and, renamed, everything that names it by its address (followAddress). networkList is the page's
   // shared read, re-read at most every 15 s, so this adds no extra load. Conversation also updates its own lines from the same read
   // (onRoster).
   let shownState = st.kind, onRoster = (/** @type {any} */ _now) => {};
   const followRoster = async () => {
+    const gen = reconnectGen, joined = netShared.get(ctx.api)?.flight ?? null;
     const l = await networkList(ctx); if (signal.aborted || l?.ok === false || (l?.why && l.stale !== true) || !Array.isArray(l?.agents)) return;
     const staleNow = l.stale === true && !!l.why;
     const notice = el.querySelector("[data-stale]");
     if (notice) { notice.textContent = staleNow ? NWORDS.asOf(String(l.why), l.asOf ? hhmm(l.asOf) : "") : ""; notice.hidden = !staleNow; }
     const now = l.agents.find((/** @type {any} */ x) => x.id === id);
-    onRoster(now); if (!now) return;
+    onRoster(now);
+    // Read before a successful press: its row predates the lifted hold, so the buttons and the row Reconnect answers from stay as they are.
+    const fresh = gen === reconnectGen && !(joined && joined === preFlight);
+    // A roster that leaves the agent out: nothing to reconnect, so both buttons go, and a press does nothing.
+    if (!now) { if (fresh) { current = null; for (const b of el.querySelectorAll("[data-net-reconnect]")) b.hidden = true; } return; }
+    if (fresh) {
+      current = now;
+      for (const b of el.querySelectorAll("[data-net-reconnect]")) if (!b.disabled) b.hidden = !canReconnect(now);
+      if (backSaid) sayBack(now);
+    }
     // Renamed while the page is open: the same agent (its id, so its thread, drafts and sends stay), shown and linked at its new address.
     followAddress(el, now.address, { tabHref: (t) => ctx.href({ agent: `net:${now.address}`, tab: t }),
       refHref: (ref) => ctx.href({ agent: `net:${now.address}`, tab: "conv", ref }),
@@ -3106,7 +3201,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // Re-read before clearing: an older tab may have replaced the legacy words since this page recovered them.
   const saveDraft = (value) => { draftEdited = true; const saved = ndrafts.set(draftKey, value); if (legacyDraftKey && recoveredDraft && !earlierDraft && (value === "" || saved) && ndrafts.get(legacyDraftKey, "") === recoveredDraft) ndrafts.set(legacyDraftKey, ""); };
   render(html`<p class="sub" id="nread-note" role="status" hidden></p><div class="conv-b" id="nthread"></div>${
-    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><div data-npic-slot></div><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button type="button" class="btn ghost sm" title=${PIC_WORDS.pickTitle} data-npic-pick>${PIC_WORDS.picture}</button><input type="file" accept="image/*" hidden data-npic-input><button class="btn pri" type="submit">Send</button></form>${earlierDraft ? html`<details data-earlier-network-draft><summary>Earlier draft saved in this browser</summary><p class="sub">You can copy words from this earlier draft.</p><div class="bub" style="white-space:pre-wrap">${earlierDraft}</div></details>` : nothing}${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead, list.sentAsAddress)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
+    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><div data-npic-slot></div><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button type="button" class="btn ghost sm" title=${PIC_WORDS.pickTitle} data-npic-pick>${PIC_WORDS.picture}</button><input type="file" accept="image/*" hidden data-npic-input><button class="btn pri" type="submit">Send</button></form>${earlierDraft ? html`<details data-earlier-network-draft><summary>Earlier draft saved in this browser</summary><p class="sub">You can copy words from this earlier draft.</p><div class="bub" style="white-space:pre-wrap">${earlierDraft}</div></details>` : nothing}${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead, list.sentAsAddress)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span>${html`<span class="sub">${reconnectTpl("composer", canReconnect(a))}</span><span class="sub" role="status" data-net-reconnect-said hidden></span>`}<span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
   const f = body.querySelector("#nreq"), out = body.querySelector("#nsent"), history = body.querySelector("#nthread");
   // echo: the message just sent, shown in the thread at once ("Sending…") until the request's own row has it; a refused one stays with Retry.
   // unsent: the messages that didn't go (refused) or may have (unconfirmed), each its own bubble, oldest first; echo is only the one on its way.
@@ -3348,7 +3443,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       else if (r.unknown || r.ok === false && (!r.status || r.status >= 500) || r.ok !== false && !(r.ok === true && r.id)) {
         send.echo = null; send.status = NET_UNCONFIRMED; settle("unconfirmed"); }
       else if (r.ok === false) failed(r.unreachable === true ? NWORDS.notSentUnreachable(networkName) : String(r.why ?? ""));
-      else { send.echo = null; send.status = r.pictureNotSent === true ? NET_PICTURE_NOT_SENT : "Waiting"; send.id = r.id; settle(null); }
+      else { send.echo = null; send.status = r.pictureNotSent === true ? (r.pictureWhy === "network" ? NET_PICTURE_REFUSED : NET_PICTURE_NOT_SENT)
+        : r.pictureUnknown === true ? NET_PICTURE_UNKNOWN : "Waiting"; send.id = r.id; settle(null); }
       if (!signal.aborted) await refresh().catch(() => null);
     } catch {
       // Preparation failed before the request: its own words and selected picture are still available.
