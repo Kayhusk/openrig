@@ -20,8 +20,8 @@ function fakeRig(o: { people?: unknown[]; notes?: Record<string, unknown>; signa
     if (a === "gateway participants --json") return { participants: o.people ?? [] };
     if (a.startsWith("gateway human notes show ")) return o.notes?.[args[4]!] ?? { ok: true, text: "", revision: "", bytes: 0, last: null, history: [] };
     if (a.startsWith("gateway human signals ")) return o.signals?.[args[3]!] ?? read([]);
-    if (a === "watchdog list --json --full") { if (o.jobs === "fail") throw new Error("daemon down"); return (Array.isArray(o.jobs) ? o.jobs : []).filter((j) => (j as { state?: string }).state === "active"); }
-    if (a === "watchdog list --all --json --full") { if (o.jobs === "fail" || o.stops === "fail") throw new Error("daemon down"); return o.jobs ?? []; }
+    if (a === "watchdog list --all-rigs --json --full") { if (o.jobs === "fail") throw new Error("daemon down"); return (Array.isArray(o.jobs) ? o.jobs : []).filter((j) => (j as { state?: string }).state === "active"); }
+    if (a === "watchdog list --all-rigs --all --json --full") { if (o.jobs === "fail" || o.stops === "fail") throw new Error("daemon down"); return o.jobs ?? []; }
     if (a === "config get agents.operator_session --json") return { value: o.operator ?? null, source: "default" };
     if (args[0] === "watchdog" && args[1] === "register") { o.registered?.push(args); return { jobId: "job-1" }; }
     throw new Error(`unexpected rig ${a}`);
@@ -250,7 +250,7 @@ describe("needs-notes: the daily reminder", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "needs-notes-skill-"));
     try {
       const fake = path.join(dir, "rig");
-      fs.writeFileSync(fake, `#!/bin/sh\ncase "$*" in\n  "gateway participants --json") echo '{"participants":[]}';;\n  "watchdog list --json --full") echo '[]';;\n  "config get agents.operator_session --json") echo '{"value":null}';;\n  "watchdog register"*) echo '{"jobId":"job-7"}';;\n  *) echo "unexpected $*" >&2; exit 3;;\nesac\n`, { mode: 0o755 });
+      fs.writeFileSync(fake, `#!/bin/sh\ncase "$*" in\n  "gateway participants --json") echo '{"participants":[]}';;\n  "watchdog list --all-rigs --json --full") echo '[]';;\n  "config get agents.operator_session --json") echo '{"value":null}';;\n  "watchdog register"*) echo '{"jobId":"job-7"}';;\n  *) echo "unexpected $*" >&2; exit 3;;\nesac\n`, { mode: 0o755 });
       const script = path.resolve(__dirname, "../assets/plugins/openrig-core/skills/needs-notes/scripts/needs-notes.mjs");
       const env = { ...process.env, RIG_BIN: fake, OPENRIG_HOME: dir };
       expect(execFileSync(process.execPath, [script, "gather"], { env, encoding: "utf8" }).trim()).toBe("No people are registered, so there are no notes to keep.");
