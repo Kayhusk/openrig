@@ -267,8 +267,9 @@ describe("RestoreOrchestrator", () => {
   });
 
   it.each([
-    ["codex", true], ["claude-code", true], ["codex", false], ["claude-code", false],
-  ] as const)("R1 probe: fresh restore protects %s project skill bytes when edited=%s", async (runtime, edited) => {
+    ["codex", true, "skill"], ["claude-code", true, "skill"], ["codex", false, "skill"], ["claude-code", false, "skill"],
+    ["claude-code", true, "subagent"], ["claude-code", false, "subagent"],
+  ] as const)("R1 probe: fresh restore protects %s edited=%s %s bytes", async (runtime, edited, category) => {
     db.close();
     db = createFullTestDb();
     rigRepo = new RigRepository(db); sessionRegistry = new SessionRegistry(db); eventBus = new EventBus(db);
@@ -278,18 +279,25 @@ describe("RestoreOrchestrator", () => {
     try {
       const agent = path.join(root, "agent"), skill = path.join(agent, "skills", "demo");
       fs.mkdirSync(skill, { recursive: true }); fs.writeFileSync(path.join(skill, "SKILL.md"), "# SKILL\nsource");
-      fs.writeFileSync(path.join(agent, "agent.yaml"), "name: probe\nversion: '1.0'\nresources:\n  skills:\n  - id: demo\n    path: skills/demo\nprofiles:\n  default:\n    uses:\n      skills: [demo]\n      guidance: []\n      subagents: []\n      plugins: []\n      runtime_resources: []\n");
+      fs.writeFileSync(path.join(agent, "demo.md"), "# subagent\nsource");
+      fs.writeFileSync(path.join(agent, "agent.yaml"), `name: probe\nversion: '1.0'\nresources:\n  skills:\n  - id: demo\n    path: skills/demo\n${category === "subagent" ? "  subagents:\n  - id: demo\n    path: demo.md\n" : ""}profiles:\n  default:\n    uses:\n      skills: [demo]\n      guidance: []\n      subagents: [${category === "subagent" ? "demo" : ""}]\n      plugins: []\n      runtime_resources: []\n`);
       const snapshot = seedRigAndSnapshot({ nodes: [{ logicalId: "dev.worker", role: "worker", runtime, cwd: root }],
         edges: [], resumeType: runtime === "codex" ? "codex_id" : "claude_id", resumeToken: "old", withCheckpoint: "dev.worker" });
       const worker = snapshot.data.nodes[0];
-      const target = path.join(root, runtime === "codex" ? ".agents" : ".claude", "skills", "demo", "SKILL.md");
+      const skillTarget = path.join(root, runtime === "codex" ? ".agents" : ".claude", "skills", "demo", "SKILL.md");
+      const target = category === "skill" ? skillTarget : path.join(root, ".claude", "agents", "demo.md");
       fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, edited ? "operator notes" : "previous version");
       const { ProjectionManifestStore } = await import("../src/domain/projection-manifest-store.js");
       const { hashContent } = await import("../src/domain/conflict-detector.js");
       new ProjectionManifestStore(db).record({ targetPath: path.dirname(target), lastHash: hashContent("previous version"), writtenAt: new Date().toISOString() });
       new ProjectionManifestStore(db).record({ targetPath: target, lastHash: hashContent("previous version"), writtenAt: new Date().toISOString() });
+      if (category === "subagent") {
+        fs.mkdirSync(path.dirname(skillTarget), { recursive: true }); fs.writeFileSync(skillTarget, "previous version");
+        new ProjectionManifestStore(db).record({ targetPath: skillTarget, lastHash: hashContent("previous version"), writtenAt: new Date().toISOString() });
+      }
       const entry = { category: "skill" as const, effectiveId: "demo", sourceSpec: "probe", sourcePath: agent, resourcePath: "skills/demo", absolutePath: skill, classification: "safe_projection" as const };
-      updateSnapshotData(snapshot, data => { data.nodeStartupContext = { [worker.id]: { runtime, projectionEntries: [entry], resolvedStartupFiles: [], startupActions: [] } }; });
+      const entries = category === "skill" ? [entry] : [entry, { ...entry, category: "subagent" as const, resourcePath: "demo.md", absolutePath: path.join(agent, "demo.md") }];
+      updateSnapshotData(snapshot, data => { data.nodeStartupContext = { [worker.id]: { runtime, projectionEntries: entries, resolvedStartupFiles: [], startupActions: [] } }; });
       const recipe = { version: 1, rigRoot: root, rigSpec: { version: "0.2", name: "probe", pods: [{ id: "dev", label: "Dev", members: [
         { id: "worker", agentRef: "local:agent", runtime, profile: "default", cwd: root } ] }] } };
       db.prepare("UPDATE nodes SET launch_recipe_json=? WHERE id=?").run(JSON.stringify(recipe), worker.id);
@@ -301,19 +309,23 @@ describe("RestoreOrchestrator", () => {
         listFiles: (d: string) => fs.readdirSync(d, { recursive: true, withFileTypes: true }).filter(e => e.isFile()).map(e => path.relative(d, path.join(e.parentPath, e.name))),
         replaceFragment: replaceClaudeFragment };
       const real = runtime === "codex" ? new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps }) : new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps });
-      const projectedIds: string[][] = [];
+      const projectedEntries: Array<{ category: string; effectiveId: string }> = [];
       const project: RuntimeAdapter["project"] = async (plan, binding) => {
-        projectedIds.push(plan.entries.map(entry => entry.effectiveId));
+        projectedEntries.push(...plan.entries);
         return real.project(plan, binding);
       };
       const adapters = { [runtime]: { ...mockFreshAdapters()["claude-code"], runtime, project } };
       const result = await createOrchestrator({ resolveStartupSelection: podInstantiator.seatStartupSelection })
         .restore(snapshot.id, { adapters, freshLogicalIds: ["dev.worker"] });
       expect(result.ok, JSON.stringify(result)).toBe(true);
-      expect(fs.readFileSync(target, "utf8")).toBe(edited ? "operator notes" : "# SKILL\nsource");
-      expect(projectedIds.flat().includes("demo")).toBe(!edited);
+      expect(fs.readFileSync(target, "utf8")).toBe(edited ? "operator notes" : category === "skill" ? "# SKILL\nsource" : "# subagent\nsource");
+      expect(projectedEntries.some(entry => entry.category === category && entry.effectiveId === "demo")).toBe(!edited);
+      if (category === "subagent") {
+        expect(fs.readFileSync(skillTarget, "utf8")).toBe("# SKILL\nsource");
+        expect(projectedEntries).toContainEqual(expect.objectContaining({ category: "skill", effectiveId: "demo" }));
+      }
       const saved = readNodeStartupSnapshot(db, worker.id);
-      expect(saved?.projectionEntries).toContainEqual(expect.objectContaining({ category: "skill", effectiveId: "demo" }));
+      expect(saved?.projectionEntries).toContainEqual(expect.objectContaining({ category, effectiveId: "demo" }));
       if (result.ok && edited) expect(result.result.warnings).toContainEqual(expect.stringContaining("PROTECTED"));
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });

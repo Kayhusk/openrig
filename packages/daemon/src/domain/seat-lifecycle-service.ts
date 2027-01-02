@@ -2809,6 +2809,7 @@ export class SeatLifecycleService {
       startupActions: startup.startupActions,
       startupActionsSource: startup.selection.source === "current" ? "resolved" : "saved",
       deselectedGuidance: startup.deselectedGuidance,
+      ...(startup.protectedEntries.length ? { replaySkip: { entries: startup.protectedEntries, files: new Set<string>() } } : {}),
       isRestore: false,
       refreshClaudeFragments: true,
       includeDurableObligations: true,

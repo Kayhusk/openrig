@@ -476,10 +476,51 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(result.warnings ?? []).not.toContainEqual(expect.stringContaining("Claude fragment selection"));
   });
 
+  it.each([true, false])("R1 probe: seat fresh protects edited=%s subagent bytes", async edited => {
+    const root = customStartupSource("demo.md").ownerRoot;
+    const seat = seedSeat({ clean: true, cwd: root });
+    fs.writeFileSync(path.join(root, "demo.md"), "# subagent\nsource");
+    fs.writeFileSync(path.join(root, "agent.yaml"), `name: probe
+version: '1.0'
+resources:
+  subagents:
+  - id: demo
+    path: demo.md
+profiles:
+  default:
+    uses:
+      subagents: [demo]
+`);
+    const target = path.join(root, ".claude", "agents", "demo.md");
+    fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, edited ? "operator notes" : "previous version");
+    const { ProjectionManifestStore } = await import("../src/domain/projection-manifest-store.js");
+    const { hashContent } = await import("../src/domain/conflict-detector.js");
+    new ProjectionManifestStore(db).record({ targetPath: target, lastHash: hashContent("previous version"), writtenAt: new Date().toISOString() });
+    const entries = [
+      { ...startupEntry("guidance", "demo"), category: "subagent", sourcePath: root, resourcePath: "demo.md", absolutePath: path.join(root, "demo.md") },
+    ];
+    db.prepare("UPDATE node_startup_context SET projection_entries_json=? WHERE node_id=?").run(JSON.stringify(entries), seat.node.id);
+    const recipe = { version: 1, rigRoot: root, rigSpec: { version: "0.2", name: seat.rig.name, pods: [{ id: "dev", label: "Dev", members: [
+      { id: "impl", agentRef: "local:.", runtime: "claude-code", profile: "default", cwd: root } ] }] } };
+    db.prepare("UPDATE nodes SET launch_recipe_json=? WHERE id=?").run(JSON.stringify(recipe), seat.node.id);
+    const { podInstantiator } = createTestApp(db, { podInstantiatorFsOps: { exists: fs.existsSync, readFile: p => fs.readFileSync(p, "utf8") } });
+    Object.assign(service, { resolveStartupSelection: podInstantiator.seatStartupSelection });
+    useRealClaudeProjection();
+    const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, reason: "R1 protection probe" });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(fs.readFileSync(target, "utf8")).toBe(edited ? "operator notes" : "# subagent\nsource");
+    const saved = service.readStartupContext(seat.node.id, root);
+    expect(saved.ok && saved.context.plan.entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ category: "subagent", effectiveId: "demo" }),
+    ]));
+    if (edited) expect(result.warnings).toContainEqual(expect.stringContaining("PROTECTED"));
+  });
+
   function useRealClaudeProjection(hashes = new Map<string, string>()): void {
     const real = new ClaudeCodeAdapter({ tmux, fsOps: {
-      readFile: file => fs.readFileSync(file, "utf8"), writeFile: fs.writeFileSync,
+      readFile: file => fs.readFileSync(file, "utf8"), writeFile: fs.writeFileSync, readBytes: fs.readFileSync,
       exists: fs.existsSync, mkdirp: dir => fs.mkdirSync(dir, { recursive: true }), copyFile: fs.copyFileSync,
+      listFiles: dir => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter(e => e.isFile()).map(e => path.relative(dir, path.join(e.parentPath, e.name))),
     }, readProjectionHash: target => hashes.get(target) ?? null,
     recordProjection: (target, content) => hashes.set(target, createHash("sha256").update(content).digest("hex")) });
     adapter.project = (plan, binding) => real.project(plan, binding);

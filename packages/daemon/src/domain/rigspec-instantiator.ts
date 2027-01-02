@@ -2608,7 +2608,7 @@ export class PodRigInstantiator {
     const nativeFiles = seatSkillsStartupFiles(node?.runtime ?? "", seatSkillPathsForNode(this.deps.db, nodeId));
     return { ok: true, files: [...await this.starterStartupFiles(context?.member.starterRef), ...files, ...nativeFiles], guidance: planned.plan.entries.filter(entry => entry.category === "guidance"),
       actions: resolved.config.startup.actions, warnings: projectionConflictWarnings(planned.plan),
-      protectedSkillIds: planned.plan.conflicts.filter(entry => entry.category === "skill" && entry.classification === "operator_conflict").map(entry => entry.effectiveId) };
+      protectedEntries: planned.plan.conflicts.filter(entry => entry.classification === "operator_conflict").map(({ category, effectiveId }) => ({ category, effectiveId })) };
   };
 
   /** Resolve today's recipe source for inspection without starting or changing the seat. */

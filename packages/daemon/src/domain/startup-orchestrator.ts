@@ -20,7 +20,7 @@ import type {
   ProjectionResult, StartupDeliveryResult, ForkSource, ReadinessResult, PreparedInput,
 } from "./runtime-adapter.js";
 import { isAttentionRequiredReadinessCode, resolveConcreteHint } from "./runtime-adapter.js";
-import { isClaudeFragmentEntry, savedProjectionEntry, type ProjectionPlan, type ResolveClaudeFragments } from "./projection-planner.js";
+import { isClaudeFragmentEntry, savedProjectionEntry, type ProjectionEntry, type ProjectionPlan, type ResolveClaudeFragments } from "./projection-planner.js";
 import { hasVerifiedStartupProof, issueStartupChallenge, STARTUP_PROOF_INSTRUCTION_LINE } from "./startup-proof.js";
 import { resolveStartupProof } from "./startup-resolver.js";
 import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
@@ -247,10 +247,10 @@ export interface StartupInput {
   refreshClaudeFragments?: boolean;
   deselectedGuidance?: string[];
   /**
-   * OPR.0.7.0.13: a fresh relaunch's decisions about the seat's own skills (seatSkillReplay): saved skill entries and
+   * Entries protected by today's projection classification or kept in the seat's own storage (seatSkillReplay), and
    * startup skill files that this start must not project or install again. They stay in the saved startup context.
    */
-  replaySkip?: { entryIds: ReadonlySet<string>; files: ReadonlySet<string> };
+  replaySkip?: { entries: ReadonlyArray<Pick<ProjectionEntry, "category" | "effectiveId">>; files: ReadonlySet<string> };
   /** Session name for harness launch (used as --name flag). */
   sessionName?: string;
   /** Resume token for restore path. Mutually exclusive with forkSource. */
@@ -791,8 +791,8 @@ export class StartupOrchestrator {
     }
     if (!(input.preserveStartupContext && (input.adapter.runtime === "claude-code" || input.adapter.runtime === "omp-tui") && input.plan.entries.length === 0)) try {
       const skip = input.replaySkip;
-      const projectedPlan = skip && skip.entryIds.size > 0
-        ? { ...projectionPlan, entries: projectionPlan.entries.filter((e) => !(e.category === "skill" && skip.entryIds.has(e.effectiveId))) }
+      const projectedPlan = skip && skip.entries.length > 0
+        ? { ...projectionPlan, entries: projectionPlan.entries.filter(e => !skip.entries.some(held => held.category === e.category && held.effectiveId === e.effectiveId)) }
         : projectionPlan;
       projectionResult = await input.adapter.project(projectedPlan, input.binding);
       warnings.push(...(projectionResult.warnings ?? []));

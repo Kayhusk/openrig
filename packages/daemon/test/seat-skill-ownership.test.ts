@@ -333,7 +333,7 @@ describe("F3: a restore's decisions hold through every later writer", () => {
         rigId: rig.id, nodeId: node.id, sessionId: session.id, binding: binding("."), adapter,
         plan: { runtime: "claude-code", cwd: ".", entries: [entry("kept"), entry("new")], startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] } as never,
         resolvedStartupFiles: [file("kept/SKILL.md"), file("new/SKILL.md")], startupActions: [], isRestore: true, skipHarnessLaunch: true,
-        replaySkip: { entryIds: new Set(["kept"]), files: new Set(["/src/kept/SKILL.md"]) },
+        replaySkip: { entries: [{ category: "skill", effectiveId: "kept" }], files: new Set(["/src/kept/SKILL.md"]) },
       });
       expect(result.ok).toBe(true);
       expect(projected).toEqual(["new"]);

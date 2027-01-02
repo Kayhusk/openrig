@@ -55,7 +55,7 @@ import { decideManagedBlock, managedBlockRecords } from "./managed-block-records
 import type { DesiredClaudeActivityHooks } from "./desired-claude-activity-hooks.js";
 import { readFootprintAnswer } from "./footprint-choice.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
-import type { ResolveClaudeFragments } from "./projection-planner.js";
+import type { ProjectionEntry, ResolveClaudeFragments } from "./projection-planner.js";
 import type {
   RestoreOutcome,
   RestoreRigResult,
@@ -3670,17 +3670,19 @@ export class RestoreOrchestrator {
             // with today's bytes. Only the rest is projected or installed. Nothing is re-resolved from today's spec. Native
             // resume replays nothing (sourceEntries is empty). The whole selection stays in the saved startup context.
             const seatSkills = (replayCtx.runtime === "claude-code" || replayCtx.runtime === "codex") && !contained ? seatSkillPathsForNode(this.db, launchResult.session.nodeId) : undefined;
-            // Keep the saved selection, but never send an operator-protected skill entry to the adapter's writer.
-            let replaySkip: { entryIds: Set<string>; files: Set<string> } | undefined = refreshed?.protectedSkillIds.length
-              ? { entryIds: new Set(refreshed.protectedSkillIds), files: new Set<string>() } : undefined;
+            // Keep the saved selection, but never send an operator-protected entry to the adapter's writer.
+            let replaySkip: { entries: Pick<ProjectionEntry, "category" | "effectiveId">[]; files: Set<string> } | undefined = refreshed?.protectedEntries.length
+              ? { entries: refreshed.protectedEntries, files: new Set<string>() } : undefined;
             if (seatSkills) {
               const replay = seatSkillReplay({ entries: filteredEntries, files: filteredFiles, paths: seatSkills,
                 rehydration: seatRehydration ?? { missing: [], refused: [] } });
-              replaySkip = { entryIds: new Set([...(replaySkip?.entryIds ?? []), ...replay.skipEntryIds]), files: replay.skipFiles };
+              const entries = [...(replaySkip?.entries ?? [])];
+              for (const effectiveId of replay.skipEntryIds) entries.push({ category: "skill", effectiveId });
+              replaySkip = { entries, files: replay.skipFiles };
               warnings?.push(...replay.warnings);
             }
 
-            // Build fresh projection plan (all safe_projection; replaySkip says which seat skills are left alone)
+            // Build fresh projection plan (all safe_projection; replaySkip keeps protected entries and stored seat skills intact)
             const plan: import("./projection-planner.js").ProjectionPlan = {
               runtime: replayCtx.runtime,
               cwd: launchCwd,

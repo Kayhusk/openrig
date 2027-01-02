@@ -8,7 +8,7 @@ import { isBuiltinStartupFile, reanchorBuiltinStartupFile, reanchorShippedProjec
 
 /** Today's startup selection, resolved through the launch recipe without changing seat choices. */
 export type ResolveStartupSelection = (rigId: string, nodeId: string) => Promise<
-  { ok: true; files: ResolvedStartupFile[]; guidance: ProjectionEntry[]; actions: StartupAction[]; warnings?: string[]; protectedSkillIds?: string[] }
+  { ok: true; files: ResolvedStartupFile[]; guidance: ProjectionEntry[]; actions: StartupAction[]; warnings?: string[]; protectedEntries?: Pick<ProjectionEntry, "category" | "effectiveId">[] }
   | { ok: false; reason: string }
 >;
 
@@ -27,8 +27,9 @@ export interface StartupSelectionChange {
 /** Merge explicit-fresh inputs (also used for read-only comparisons). Skills, native resources and seat settings stay saved. */
 export async function refreshStartupSelection(saved: StartupSelectionInputs, resolve: ResolveStartupSelection | undefined,
   rigId: string, nodeId: string, warnings: string[]) {
+  const protectedEntries: Pick<ProjectionEntry, "category" | "effectiveId">[] = [];
   const unchanged = { ...saved, selection: { source: "saved", added: [], removed: [] } as StartupSelectionChange,
-    deselectedGuidance: [] as string[], protectedSkillIds: [] as string[] };
+    deselectedGuidance: [] as string[], protectedEntries };
   if (!resolve) return unchanged;
   const current = await resolve(rigId, nodeId).catch(() => ({ ok: false as const, reason: "resolution failed" }));
   if (!current.ok) {
@@ -56,7 +57,7 @@ export async function refreshStartupSelection(saved: StartupSelectionInputs, res
   const deselectedGuidance = guidanceIds(savedFiles, savedEntries).filter(id => !selectedIds.has(id));
   return {
     plan: { ...saved.plan, entries, startup: { files, actions } },
-    resolvedStartupFiles: files, startupActions: actions, deselectedGuidance, protectedSkillIds: current.protectedSkillIds ?? [],
+    resolvedStartupFiles: files, startupActions: actions, deselectedGuidance, protectedEntries: current.protectedEntries ?? [],
     selection: { source: "current", added: after.filter(path => !before.includes(path)), removed: before.filter(path => !after.includes(path)) } as StartupSelectionChange,
   };
 }
