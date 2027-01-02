@@ -93,6 +93,21 @@ describe("held view: recorded history of the current blocked period", () => {
     expect(await (await ageView("86400")).json()).toMatchObject({ rows: [], rowCount: 0 });
   });
 
+  it("preserves rig scoping and fixture exclusion in the age-filtered branch", async () => {
+    projector = new ViewProjector(db, bus, { now: () => new Date("2027-01-02T12:00:00Z") });
+    const own = await create();
+    const anotherRig = await create();
+    const fixture = await create();
+    for (const id of [own, anotherRig, fixture]) {
+      const first = park(id, false);
+      db.prepare("UPDATE queue_transitions SET ts = '2027-01-01T00:00:00Z' WHERE transition_id = ?").run(first.transitionId);
+    }
+    db.prepare("UPDATE queue_items SET source_session = 'lead@other', destination_session = 'builder@other' WHERE qitem_id = ?").run(anotherRig);
+    db.prepare("UPDATE queue_items SET source_session = 'lead@fixture-vendor' WHERE qitem_id = ?").run(fixture);
+    const result = await (await ageView("86400")).json();
+    expect(result.rows.map((row: { qitem_id: string }) => row.qitem_id)).toEqual([own]);
+  });
+
   it.each([
     ["2027-01-02T11:00:00Z", false],
     ["2027-01-02T13:00:00Z", false],
