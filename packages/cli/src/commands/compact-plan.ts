@@ -709,7 +709,7 @@ Examples:
           } catch (err) {
             // An explicitly selected rig has no useful partial inventory. For
             // fleet plans, keep healthy seats while making every omission visible.
-            if (opts.rig) throw err;
+            if (explicitRig !== undefined) throw err;
             incompleteRigs.push({ rig: rig.name, status: failureStatus });
           }
         }

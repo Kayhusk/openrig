@@ -15,7 +15,7 @@ afterEach(async () => {
   process.exitCode = undefined;
 });
 
-it("marks partial native HTTP inventory while preserving healthy rigs", async () => {
+it.each([[], ["--rig", ""], ["--rig", " \t "]].map((rigArgs) => ({ rigArgs })))("marks partial native HTTP inventory while preserving healthy rigs with $rigArgs", async ({ rigArgs }) => {
   let failedRoute = "/api/ps";
   let status = 503;
   let malformedNodes = false;
@@ -52,7 +52,7 @@ it("marks partial native HTTP inventory while preserving healthy rigs", async ()
       for (const code of [401, 503]) {
         failedRoute = route; status = code; process.exitCode = undefined;
         log.mockClear(); error.mockClear(); requests.length = 0;
-        await compactPlanCommand(deps).parseAsync(output, { from: "user" });
+        await compactPlanCommand(deps).parseAsync([...output, ...rigArgs], { from: "user" });
         expect.soft(process.exitCode).toBe(route === "/api/ps" ? 2 : 1);
         if (route === "/api/ps") {
           expect.soft(error.mock.calls.flat().join(" ")).toContain(`HTTP ${code}`);
@@ -70,11 +70,11 @@ it("marks partial native HTTP inventory while preserving healthy rigs", async ()
     }
   }
   failedRoute = ""; malformedRigs = true; process.exitCode = undefined; log.mockClear(); error.mockClear();
-  await compactPlanCommand(deps).parseAsync(["--json"], { from: "user" });
+  await compactPlanCommand(deps).parseAsync(["--json", ...rigArgs], { from: "user" });
   expect(process.exitCode).toBe(2); expect(error.mock.calls.flat().join(" ")).toContain("Rig inventory is not an array");
   expect(log).not.toHaveBeenCalled();
   malformedRigs = false; malformedNodes = true; process.exitCode = undefined; log.mockClear(); error.mockClear();
-  await compactPlanCommand(deps).parseAsync(["--json"], { from: "user" });
+  await compactPlanCommand(deps).parseAsync(["--json", ...rigArgs], { from: "user" });
   expect(process.exitCode).toBe(1);
   expect(JSON.parse(String(log.mock.calls[0]![0])).incompleteRigs).toEqual([{ rig: "beta", status: "invalid_inventory" }]);
   process.exitCode = undefined; log.mockClear(); error.mockClear();
@@ -87,13 +87,13 @@ it("marks partial native HTTP inventory while preserving healthy rigs", async ()
   expect(process.exitCode).toBe(2); expect(log).not.toHaveBeenCalled();
   expect(error.mock.calls.flat().join(" ")).toContain("HTTP 503");
   status = 0; process.exitCode = undefined; log.mockClear(); error.mockClear();
-  await compactPlanCommand(deps).parseAsync(["--json"], { from: "user" });
+  await compactPlanCommand(deps).parseAsync(["--json", ...rigArgs], { from: "user" });
   const partial = JSON.parse(String(log.mock.calls[0]![0]));
   expect(process.exitCode).toBe(1);
   expect(partial.incompleteRigs).toEqual([{ rig: "beta", status: "request_failed" }]);
   expect(partial.candidates[0].session).toBe("orch-lead@alpha");
   failedRoute = ""; process.exitCode = undefined; log.mockClear(); error.mockClear();
-  await compactPlanCommand(deps).parseAsync(["--json"], { from: "user" });
+  await compactPlanCommand(deps).parseAsync(["--json", ...rigArgs], { from: "user" });
   expect(process.exitCode).toBeUndefined(); expect(error).not.toHaveBeenCalled();
   expect(JSON.parse(String(log.mock.calls[0]![0])).summary.candidateCount).toBe(1);
   expect(JSON.parse(String(log.mock.calls[0]![0])).incompleteRigs).toEqual([]);
