@@ -4,7 +4,7 @@ import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { getNodeInventory, getNodeInventoryForRigs } from "../src/domain/node-inventory.js";
-import { readFreshOccupantRelations } from "../src/domain/fresh-occupant-relation.js";
+import { readFreshOccupantRelations, readReadyFreshLaunchFences } from "../src/domain/fresh-occupant-relation.js";
 
 // Without ANALYZE statistics SQLite's join order here does not depend on table size, so a
 // small fixture shows the plan a long-lived install's daemon runs on every inventory read.
@@ -93,5 +93,29 @@ describe("ready fresh-launch fences", () => {
     db.prepare("INSERT INTO events (rig_id, node_id, type, payload) VALUES ('rig-1', NULL, 'restore.completed', ?)")
       .run(JSON.stringify({ result: { nodes: [{ nodeId: "node-1", status: "resumed" }] } }));
     expect(getNodeInventory(db, "rig-1")[0]?.restoreOutcome).toBe("resumed");
+  });
+
+  it("ignores malformed and non-object seat.fresh_launched payloads without crashing relations, fences, or inventory", () => {
+    const db = seeded();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES ('node-corrupt', 'rig-1', 'dev.qa', 'claude-code')").run();
+    db.prepare("INSERT INTO occupant_tenures (id, node_id, generation_ordinal, generation_uuid, kind) VALUES ('tenure-corrupt', 'node-corrupt', 1, 'gen-c', 'fresh')").run();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES ('node-after', 'rig-1', 'dev.ops', 'claude-code')").run();
+    db.prepare("INSERT INTO occupant_tenures (id, node_id, generation_ordinal, generation_uuid, kind) VALUES ('tenure-after', 'node-after', 1, 'gen-a', 'fresh')").run();
+
+    const validSeq = (db.prepare("SELECT seq FROM events WHERE node_id = 'node-1' AND type = 'seat.fresh_launched'").get() as { seq: number }).seq;
+    const insert = db.prepare("INSERT INTO events (rig_id, node_id, type, payload) VALUES ('rig-1', ?, 'seat.fresh_launched', ?)");
+    for (const badPayload of ["{corrupt", "", "null", "[]", "42", '"text"', "true"]) {
+      insert.run("node-1", badPayload);
+      insert.run("node-corrupt", badPayload);
+      insert.run("node-after", badPayload);
+    }
+    const afterSeq = Number(
+      insert.run("node-after", JSON.stringify({ nodeId: "node-after", sessionId: "sess-after", newGeneration: "gen-a", status: "ready" })).lastInsertRowid,
+    );
+
+    expect(readFreshOccupantRelations(db, "rig-1")).toEqual({ "node-1": "sess-1", "node-after": "sess-after" });
+    expect(readReadyFreshLaunchFences(db, "rig-1")).toEqual(new Map([["node-1", validSeq], ["node-after", afterSeq]]));
+    expect(readReadyFreshLaunchFences(db)).toEqual(new Map([["node-1", validSeq], ["node-after", afterSeq]]));
+    expect(getNodeInventory(db, "rig-1").find((entry) => entry.nodeId === "node-1")?.restoreOutcome).toBe("n-a");
   });
 });

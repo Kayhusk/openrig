@@ -72,6 +72,22 @@ it("reads a carried request's person by the hub's name, cleaned and short; witho
   } finally { await hub.end(); }
 });
 
+it("reads the sender's name from a listed row and a show alike: a name on one line, never an address or a terminal sequence", async () => {
+  const row = (sourceName: unknown) => ({ qitemId: "hub-2", sourceSession: "lead@n-team", destinationSession: "person-rowan@n-team", state: "pending", body: "b", sourceName });
+  const text = (value: unknown) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
+  const callTool = vi.fn().mockResolvedValueOnce(text([row("Claude\n  Code 1 "), row("lead@n-team"), row(""), row(7), row("\u0007A\u001b[2JB"), row("\u001b[2J\u001b[31m")]))
+    .mockResolvedValueOnce(text({ item: row("Claude\tCode\n1") }));
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  (Client.prototype as unknown as { callTool: unknown }).callTool = callTool;
+  const hub = await connectMcpHub("https://hub.example/mcp", "fixture");
+  try {
+    // Terminal sequences and control characters never reach a summary a terminal prints; a name that's nothing else is none (the
+    // address is shown then).
+    expect((await hub.listOwned("pending", 5)).map((it) => it.sourceName ?? null)).toEqual(["Claude Code 1", null, null, null, "AB", null]);
+    expect((await hub.show("hub-2")).sourceName).toBe("Claude Code 1");
+  } finally { await hub.end(); }
+});
+
 it("reads our own label for an outside contact, and nothing else of its outside record", async () => {
   const shown = (outside: unknown) => ({ content: [{ type: "text", text: JSON.stringify({ item: { qitemId: "hub-2", sourceSession: `outside:lnk${"b3".repeat(13)}`, destinationSession: "lead@n-team", state: "pending", outside } }) }] });
   const callTool = vi.fn().mockResolvedValueOnce(shown({ label: " Lee's brand\u0007 writer ", name: "Their Own Name", agentName: "Their Agent", person: "Their Person" }))
@@ -112,4 +128,21 @@ it("a result's answer is its first text part: a part the hub adds after it (carr
     .toEqual([{ qitemId: "q1" }]);
   expect(parseHubToolResult({ content: [{ type: "text", text: "{\"ok\":" }, { type: "text", text: "true}" }] })).toEqual({ ok: true });
   expect(() => parseHubToolResult({ content: [{ type: "text", text: "not json" }, carried] })).toThrow(/isn't JSON/);
+});
+
+it("sends a question's options on a question to a requester as on one to the asker's person; tags go only with askPerson", async () => {
+  const created = { content: [{ type: "text", text: JSON.stringify({ qitemId: "hub-q", sourceSession: "lead@n-team", destinationSession: "asker@n-team", state: "pending" }) }] };
+  const callTool = vi.fn().mockResolvedValue(created);
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  (Client.prototype as unknown as { callTool: unknown }).callTool = callTool;
+  const hub = await connectMcpHub("https://hub.example/mcp", "fixture");
+  const humanQuestions = [{ id: "audience", question: "Which audience?", options: [{ id: "team", label: "The team" }, { id: "all", label: "Everyone" }] }];
+  try {
+    await hub.create({ qitemId: "q-req", requesterOf: "hub-work", body: "Which audience?", humanQuestions, tags: ["kept-out"] } as never);
+    const sent = (callTool.mock.calls.at(-1)![0] as { arguments: Record<string, unknown> }).arguments;
+    expect(sent).toMatchObject({ qitemId: "q-req", requesterOf: "hub-work", humanQuestions });
+    expect(sent).not.toHaveProperty("tags");
+    await hub.create({ qitemId: "q-me", askPerson: true, body: "Which audience?", humanQuestions, tags: ["kept"] } as never);
+    expect((callTool.mock.calls.at(-1)![0] as { arguments: Record<string, unknown> }).arguments).toMatchObject({ humanQuestions, tags: ["kept"] });
+  } finally { await hub.end(); }
 });

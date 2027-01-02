@@ -96,6 +96,6 @@ test("Reconnect: the buttons are always there, the answer uses the roster's late
   // (joinedFlightChecks, failedPressChecks); these are secondary guards on its shape.
   assert.match(press, /reconnectGen \+= 1;[\s\S]{0,400}preFlight = netShared\.get\(ctx\.api\)\?\.flight \?\? null;/);
   assert.match(press, /\} else \{[\s\S]{0,400}b\.hidden = !\(current && canReconnect\(current\)\);/);
-  assert.match(follow, /if \(!now\) \{ if \(fresh\) \{ current = null; for \(const b of el\.querySelectorAll\("\[data-net-reconnect\]"\)\) b\.hidden = true; \} return; \}/);
+  assert.match(follow, /if \(!now\) \{ if \(fresh\) \{ current = null; for \(const b of el\.querySelectorAll\("\[data-net-reconnect\]"\)\) b\.hidden = true; if \(!staleNow\) netActions\?\.update\(null\); \} return; \}/);
   assert.match(press, /^const pressReconnect = async \(\) => \{\s*\/\/[^\n]*\n\s*if \(!current\) return;/);
 });

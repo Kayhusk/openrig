@@ -251,9 +251,9 @@ export class CodexInPlaceRestart {
     this.daemonStartedAt = deps.daemonStartedAt ?? new Date(Date.now() - process.uptime() * 1000);
   }
 
-  /** The newest started-event seq for a node; a request records it before waiting for the lifecycle lease. */
+  /** The started-event seq a request records before waiting for the lifecycle lease. */
   latestStartedSeq(nodeId: string): number {
-    return latestRestartStartedSeq(this.deps.db, nodeId);
+    return restartStartedSeqBeforeWait(this.deps.db, nodeId);
   }
 
   /** Every gate, read-only. Returns the report a restart would start from, or the refusal it would give. */
@@ -1375,9 +1375,8 @@ export function defaultInPlaceRestartIo(): InPlaceRestartIo {
   };
 }
 
-/** #3766, shared by the Codex and Claude in-place restarters: the newest started-event seq for a node. A request records it
- *  before waiting for the lifecycle lease. */
-export function latestRestartStartedSeq(db: BetterSqlite3.Database, nodeId: string): number {
+/** #3766: the newest started-event seq for a node. */
+function latestRestartStartedSeq(db: BetterSqlite3.Database, nodeId: string): number {
   const row = db.prepare("SELECT MAX(seq) AS seq FROM events WHERE node_id = ? AND type = ?")
     .get(nodeId, RESTART_STARTED) as { seq: number | null } | undefined;
   return row?.seq ?? 0;
@@ -1394,6 +1393,13 @@ const restartsInFlight = new Set<string>();
 export async function whileRestartInFlight<T>(nodeId: string, restart: () => Promise<T>): Promise<T> {
   restartsInFlight.add(nodeId);
   try { return await restart(); } finally { restartsInFlight.delete(nodeId); }
+}
+
+/** #3766, shared by both in-place restarters: the started-event seq a request records before waiting for the lifecycle
+ *  lease. A restart already running in this daemon counts as one that ran during the wait, so its event is left out. */
+export function restartStartedSeqBeforeWait(db: BetterSqlite3.Database, nodeId: string): number {
+  const started = latestRestartStartedSeq(db, nodeId);
+  return started > 0 && restartsInFlight.has(nodeId) ? started - 1 : started;
 }
 
 /** #3766, shared by both in-place restarters: refuses while a restart of this seat is running in this daemon (#4628), or

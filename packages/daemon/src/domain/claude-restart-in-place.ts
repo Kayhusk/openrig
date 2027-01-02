@@ -35,7 +35,7 @@ import { composeClaudeRestartArguments, isHookBridgeHook, type OwnedSettingOutco
 import { claudeMcpConfiguration, claudeRoleMcpLaunchError, legacyClaudeMcpOptOutWarning, reconcileClaudeRoleMcp, type RoleMcpLaunch } from "./role-mcp.js";
 import { claudeMcpLaunchEnv } from "./claude-mcp.js";
 import {
-  defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript, latestRestartStartedSeq, type LastRestart, observeAfterStop, RESTART_FINISHED, RESTART_STARTED, restartHistory, whileRestartInFlight,
+  defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript, type LastRestart, observeAfterStop, RESTART_FINISHED, RESTART_STARTED, restartHistory, restartStartedSeqBeforeWait, whileRestartInFlight,
   type InPlaceRestartTmux, type ProcessFacts,
 } from "./seat-restart-in-place.js";
 import { launchedRigRecord } from "./seat-rig-cli.js";
@@ -301,9 +301,9 @@ export class ClaudeInPlaceRestart {
     this.daemonStartedAt = deps.daemonStartedAt ?? new Date(Date.now() - process.uptime() * 1000);
   }
 
-  /** The newest started-event seq for a node; a request records it before waiting for the lifecycle lease. */
+  /** The started-event seq a request records before waiting for the lifecycle lease. */
   latestStartedSeq(nodeId: string): number {
-    return latestRestartStartedSeq(this.deps.db, nodeId);
+    return restartStartedSeqBeforeWait(this.deps.db, nodeId);
   }
 
   /** Every check, read-only: the plan a restart would start from, or the refusal it would give. Not a reservation. */
