@@ -3670,11 +3670,13 @@ export class RestoreOrchestrator {
             // with today's bytes. Only the rest is projected or installed. Nothing is re-resolved from today's spec. Native
             // resume replays nothing (sourceEntries is empty). The whole selection stays in the saved startup context.
             const seatSkills = (replayCtx.runtime === "claude-code" || replayCtx.runtime === "codex") && !contained ? seatSkillPathsForNode(this.db, launchResult.session.nodeId) : undefined;
-            let replaySkip: { entryIds: Set<string>; files: Set<string> } | undefined;
+            // Keep the saved selection, but never send an operator-protected skill entry to the adapter's writer.
+            let replaySkip: { entryIds: Set<string>; files: Set<string> } | undefined = refreshed?.protectedSkillIds.length
+              ? { entryIds: new Set(refreshed.protectedSkillIds), files: new Set<string>() } : undefined;
             if (seatSkills) {
               const replay = seatSkillReplay({ entries: filteredEntries, files: filteredFiles, paths: seatSkills,
                 rehydration: seatRehydration ?? { missing: [], refused: [] } });
-              replaySkip = { entryIds: replay.skipEntryIds, files: replay.skipFiles };
+              replaySkip = { entryIds: new Set([...(replaySkip?.entryIds ?? []), ...replay.skipEntryIds]), files: replay.skipFiles };
               warnings?.push(...replay.warnings);
             }
 

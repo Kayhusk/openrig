@@ -1,3 +1,4 @@
+import { readNodeStartupSnapshot } from "../src/domain/restore-guidance.js";
 import { Hono } from "hono";
 import { providerRoutes } from "../src/routes/provider.js";
 import type { ClaudeSeatRelaunch } from "../src/domain/provider/provider-service.js";
@@ -263,6 +264,58 @@ describe("RestoreOrchestrator", () => {
       expect(JSON.parse(saved.resolved_files_json)).toEqual([newFile]);
       expect(vi.mocked(tmux.sendText).mock.calls.some(call => call[1] === "seat override")).toBe(true);
     }
+  });
+
+  it.each([
+    ["codex", true], ["claude-code", true], ["codex", false], ["claude-code", false],
+  ] as const)("R1 probe: fresh restore protects %s project skill bytes when edited=%s", async (runtime, edited) => {
+    db.close();
+    db = createFullTestDb();
+    rigRepo = new RigRepository(db); sessionRegistry = new SessionRegistry(db); eventBus = new EventBus(db);
+    snapshotRepo = new SnapshotRepository(db); checkpointStore = new CheckpointStore(db);
+    snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "r1-probe-"));
+    try {
+      const agent = path.join(root, "agent"), skill = path.join(agent, "skills", "demo");
+      fs.mkdirSync(skill, { recursive: true }); fs.writeFileSync(path.join(skill, "SKILL.md"), "# SKILL\nsource");
+      fs.writeFileSync(path.join(agent, "agent.yaml"), "name: probe\nversion: '1.0'\nresources:\n  skills:\n  - id: demo\n    path: skills/demo\nprofiles:\n  default:\n    uses:\n      skills: [demo]\n      guidance: []\n      subagents: []\n      plugins: []\n      runtime_resources: []\n");
+      const snapshot = seedRigAndSnapshot({ nodes: [{ logicalId: "dev.worker", role: "worker", runtime, cwd: root }],
+        edges: [], resumeType: runtime === "codex" ? "codex_id" : "claude_id", resumeToken: "old", withCheckpoint: "dev.worker" });
+      const worker = snapshot.data.nodes[0];
+      const target = path.join(root, runtime === "codex" ? ".agents" : ".claude", "skills", "demo", "SKILL.md");
+      fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, edited ? "operator notes" : "previous version");
+      const { ProjectionManifestStore } = await import("../src/domain/projection-manifest-store.js");
+      const { hashContent } = await import("../src/domain/conflict-detector.js");
+      new ProjectionManifestStore(db).record({ targetPath: path.dirname(target), lastHash: hashContent("previous version"), writtenAt: new Date().toISOString() });
+      new ProjectionManifestStore(db).record({ targetPath: target, lastHash: hashContent("previous version"), writtenAt: new Date().toISOString() });
+      const entry = { category: "skill" as const, effectiveId: "demo", sourceSpec: "probe", sourcePath: agent, resourcePath: "skills/demo", absolutePath: skill, classification: "safe_projection" as const };
+      updateSnapshotData(snapshot, data => { data.nodeStartupContext = { [worker.id]: { runtime, projectionEntries: [entry], resolvedStartupFiles: [], startupActions: [] } }; });
+      const recipe = { version: 1, rigRoot: root, rigSpec: { version: "0.2", name: "probe", pods: [{ id: "dev", label: "Dev", members: [
+        { id: "worker", agentRef: "local:agent", runtime, profile: "default", cwd: root } ] }] } };
+      db.prepare("UPDATE nodes SET launch_recipe_json=? WHERE id=?").run(JSON.stringify(recipe), worker.id);
+      const { createTestApp } = await import("./helpers/test-app.js");
+      const { CodexRuntimeAdapter } = await import("../src/adapters/codex-runtime-adapter.js");
+      const { podInstantiator } = createTestApp(db, { podInstantiatorFsOps: { exists: fs.existsSync, readFile: p => fs.readFileSync(p, "utf8") } });
+      const fsOps = { readFile: (f: string) => fs.readFileSync(f, "utf8"), writeFile: (f: string, c: string) => fs.writeFileSync(f, c), exists: fs.existsSync,
+        mkdirp: (d: string) => { fs.mkdirSync(d, { recursive: true }); }, copyFile: fs.copyFileSync, readBytes: (f: string) => fs.readFileSync(f),
+        listFiles: (d: string) => fs.readdirSync(d, { recursive: true, withFileTypes: true }).filter(e => e.isFile()).map(e => path.relative(d, path.join(e.parentPath, e.name))),
+        replaceFragment: replaceClaudeFragment };
+      const real = runtime === "codex" ? new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps }) : new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps });
+      const projectedIds: string[][] = [];
+      const project: RuntimeAdapter["project"] = async (plan, binding) => {
+        projectedIds.push(plan.entries.map(entry => entry.effectiveId));
+        return real.project(plan, binding);
+      };
+      const adapters = { [runtime]: { ...mockFreshAdapters()["claude-code"], runtime, project } };
+      const result = await createOrchestrator({ resolveStartupSelection: podInstantiator.seatStartupSelection })
+        .restore(snapshot.id, { adapters, freshLogicalIds: ["dev.worker"] });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(fs.readFileSync(target, "utf8")).toBe(edited ? "operator notes" : "# SKILL\nsource");
+      expect(projectedIds.flat().includes("demo")).toBe(!edited);
+      const saved = readNodeStartupSnapshot(db, worker.id);
+      expect(saved?.projectionEntries).toContainEqual(expect.objectContaining({ category: "skill", effectiveId: "demo" }));
+      if (result.ok && edited) expect(result.result.warnings).toContainEqual(expect.stringContaining("PROTECTED"));
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
   it("checks explicitly fresh checkpoint guidance against the newly saved selection", async () => {
