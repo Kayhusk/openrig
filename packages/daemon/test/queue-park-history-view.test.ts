@@ -31,6 +31,89 @@ describe("held view: recorded history of the current blocked period", () => {
   }
   const shown = (id: string) => projector.show("held").rows.find(row => row.qitem_id === id);
 
+  async function ageView(seconds: string, limit = 100, name = "held") {
+    const app = new Hono<{ Variables: { viewProjector: ViewProjector; eventBus: EventBus } }>();
+    app.use("*", async (c, next) => { c.set("viewProjector", projector); c.set("eventBus", bus); await next(); });
+    app.route("/api/views", viewsRoutes());
+    return app.request(`/api/views/${name}?rig=lab&limit=${limit}&externalOlderThanSeconds=${encodeURIComponent(seconds)}`);
+  }
+
+  it("filters external parks by their recorded period start before limiting, not their latest note", async () => {
+    projector = new ViewProjector(db, bus, { now: () => new Date("2027-01-02T12:00:00Z") });
+    const old = await create();
+    const first = park(old);
+    db.prepare("UPDATE queue_transitions SET ts = '2027-01-01T11:59:59Z' WHERE transition_id = ?").run(first.transitionId);
+    repo.update({ qitemId: old, actorSession: "builder@lab", transitionNote: "A recent note does not restart the park." });
+    const young = await create();
+    const youngPark = park(young);
+    db.prepare("UPDATE queue_transitions SET ts = '2027-01-02T11:59:59Z' WHERE transition_id = ?").run(youngPark.transitionId);
+    db.prepare("UPDATE queue_items SET ts_updated = '2027-01-03T00:00:00Z' WHERE qitem_id = ?").run(young);
+    const other = await create();
+    park(other);
+    db.prepare("UPDATE queue_items SET blocked_on = 'auth:reply' WHERE qitem_id = ?").run(other);
+    const before = db.prepare("SELECT total_changes() AS changes").get();
+    const sequence = bus.maxSeq();
+    const response = await ageView("86400", 1);
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result).toMatchObject({ rowCount: 1, externalAgeFilter: { olderThanSeconds: 86400, unknownStartsIncluded: true } });
+    expect(result.rows.map((r: { qitem_id: string }) => r.qitem_id)).toEqual([old]);
+    expect(db.prepare("SELECT total_changes() AS changes").get()).toEqual(before);
+    expect(bus.maxSeq()).toBe(sequence);
+  });
+
+  it("uses a known start on event-only holds even when re-arm history is unknown", async () => {
+    projector = new ViewProjector(db, bus, { now: () => new Date("2027-01-02T12:00:00Z") });
+    const old = await create();
+    const first = park(old, false);
+    db.prepare("UPDATE queue_transitions SET ts = '2027-01-01T00:00:00Z' WHERE transition_id = ?").run(first.transitionId);
+    const response = await ageView("86400");
+    expect(await response.json()).toMatchObject({ rows: [expect.objectContaining({ qitem_id: old,
+      park_history: { status: "unknown", startedAt: "2027-01-01T00:00:00Z", recordedRearms: null, reason: "initial-wake-not-recorded" } })] });
+  });
+
+  it("keeps an unrecorded start explicitly unknown instead of guessing from row timestamps", async () => {
+    const id = await create();
+    park(id, false);
+    db.prepare("DELETE FROM queue_transitions WHERE qitem_id = ? AND state <> 'blocked'").run(id);
+    const response = await ageView("86400");
+    expect(await response.json()).toMatchObject({ externalAgeFilter: { unknownStartsIncluded: true },
+      rows: [expect.objectContaining({ qitem_id: id, park_history: { status: "unknown", startedAt: null,
+        recordedRearms: null, reason: "park-boundary-not-recorded" } })] });
+  });
+
+  it("does not carry the first park's age across a real unblock and repark", async () => {
+    projector = new ViewProjector(db, bus, { now: () => new Date("2027-01-02T12:00:00Z") });
+    const id = await create();
+    const first = park(id);
+    db.prepare("UPDATE queue_transitions SET ts = '2027-01-01T00:00:00Z' WHERE transition_id = ?").run(first.transitionId);
+    repo.update({ qitemId: id, actorSession: "builder@lab", state: "in-progress" });
+    const next = park(id);
+    db.prepare("UPDATE queue_transitions SET ts = '2027-01-02T11:00:00Z' WHERE transition_id = ?").run(next.transitionId);
+    expect(await (await ageView("86400")).json()).toMatchObject({ rows: [], rowCount: 0 });
+  });
+
+  it.each([
+    ["2027-01-02T11:00:00Z", false],
+    ["2027-01-02T13:00:00Z", false],
+    ["2027-01-02T10:59:59Z", true],
+  ])("compares recorded start %s strictly against the caller's age", async (timestamp, included) => {
+    projector = new ViewProjector(db, bus, { now: () => new Date("2027-01-02T12:00:00Z") });
+    const id = await create();
+    const first = park(id, false);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE transition_id = ?").run(timestamp, first.transitionId);
+    const result = await (await ageView("3600")).json();
+    expect(result.rows.map((r: { qitem_id: string }) => r.qitem_id)).toEqual(included ? [id] : []);
+  });
+
+  it.each(["0", "-1", "0.5", "NaN", "Infinity", "9007199254740992"])("refuses invalid age %s without running the view", async seconds => {
+    expect((await ageView(seconds)).status).toBe(400);
+  });
+
+  it("refuses the age option on a different view", async () => {
+    expect((await ageView("60", 100, "founder")).status).toBe(400);
+  });
+
   it("shows the first park's recorded time and zero subsequent wake arms", async () => {
     const id = await create();
     const first = park(id);

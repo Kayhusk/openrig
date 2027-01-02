@@ -3,6 +3,7 @@ import { DaemonClient } from "../client.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
+import { wakeDurationSeconds } from "../cli-error.js";
 
 /**
  * `rig view` — coordination primitive L5 (view) commands (PL-004 Phase B).
@@ -62,20 +63,29 @@ export function viewCommand(depsOverride?: ViewDeps): Command {
     )
     .option("--rig <rig>", "Filter by rig name (matches destination_session OR source_session @<rig>)")
     .option("--limit <n>", "Result row limit", "100")
+    .option("--external-older-than <duration>", "Held only: external parks older than this age (s/m/h); unknown starts remain labeled", wakeDurationSeconds)
     .option("--mission <id>", "Mission scope for the execution view (defaults to the newest release-* mission)")
     .option("--project <name>", "Project scope for the execution view")
     .option("--json", "JSON output for agents")
-    .action(async (viewName: string, opts: { rig?: string; limit: string; mission?: string; project?: string; json?: boolean }) => {
+    .action(async (viewName: string, opts: { rig?: string; limit: string; externalOlderThan?: number; mission?: string; project?: string; json?: boolean }) => {
+      if (opts.externalOlderThan !== undefined && viewName !== "held") cmd.error("--external-older-than is only supported for held");
       const deps = getDeps();
       const params = new URLSearchParams();
       if (opts.rig) params.set("rig", opts.rig);
       if (opts.limit) params.set("limit", opts.limit);
       if (opts.mission) params.set("mission", opts.mission);
       if (opts.project) params.set("project", opts.project);
+      if (opts.externalOlderThan !== undefined) params.set("externalOlderThanSeconds", String(opts.externalOlderThan));
       const query = params.toString();
       await withClient(deps, async (client) => {
         const path = `/api/views/${encodeURIComponent(viewName)}${query ? `?${query}` : ""}`;
         const res = await client.get<unknown>(path);
+        if (opts.externalOlderThan !== undefined && res.status < 400
+          && (res.data as { externalAgeFilter?: { olderThanSeconds?: number } } | null)?.externalAgeFilter?.olderThanSeconds !== opts.externalOlderThan) {
+          printResult(opts.json ?? false, { error: "external_age_filter_unconfirmed",
+            message: "The daemon did not confirm the external park age filter. Update the daemon before using this option." }, 400);
+          return;
+        }
         printResult(opts.json ?? false, res.data, res.status);
       });
     });

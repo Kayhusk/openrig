@@ -72,6 +72,74 @@ describe("rig view CLI (PL-004 Phase B)", () => {
     expect(call).toBeDefined();
   });
 
+  it("passes a caller-chosen external park age to held without any write", async () => {
+    const { deps, calls } = makeDeps({ routes: {
+      "GET /api/views/held?limit=100&externalOlderThanSeconds=604800": { status: 200,
+        data: { rows: [], externalAgeFilter: { olderThanSeconds: 604800, unknownStartsIncluded: true } } },
+    } });
+    const program = createProgram({ viewDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "view", "show", "held", "--external-older-than", "168h", "--json"]);
+    expect(calls).toEqual([{ method: "GET", path: "/api/views/held?limit=100&externalOlderThanSeconds=604800" }]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("does not report a filter as applied when an older daemon ignores it", async () => {
+    const { deps } = makeDeps();
+    const program = createProgram({ viewDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "view", "show", "held", "--external-older-than", "1h", "--json"]);
+    expect(process.exitCode).toBe(1);
+    expect(logs.join("\n")).toContain("external_age_filter_unconfirmed");
+  });
+
+  it("does not send the age option to an unsupported view", async () => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ viewDeps: deps });
+    program.exitOverride();
+    // The view command was built before the program's exit override was set.
+    program.commands.find((command) => command.name() === "view")!
+      .exitOverride().configureOutput({ writeErr: (text) => errors.push(text) });
+    await expect(program.parseAsync(["node", "rig", "view", "show", "founder", "--external-older-than", "1h"]))
+      .rejects.toThrow("--external-older-than is only supported for held");
+    expect(errors.join("\n")).toContain("--external-older-than is only supported for held");
+    expect(calls).toHaveLength(0);
+  });
+
+  it("the real held HTTP projection returns the old park through the CLI without writes", async () => {
+    const { Hono } = await import("hono");
+    const { cloneAllMigrationsTestDb } = await import("../../daemon/test/helpers/test-db-template.js");
+    const { EventBus } = await import("../../daemon/dist/domain/event-bus.js");
+    const { QueueRepository } = await import("../../daemon/dist/domain/queue-repository.js");
+    const { ViewProjector } = await import("../../daemon/dist/domain/view-projector.js");
+    const { viewsRoutes } = await import("../../daemon/dist/routes/views.js");
+    const db = cloneAllMigrationsTestDb();
+    try {
+      const bus = new EventBus(db);
+      const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+      const row = await repo.create({ sourceSession: "lead@lab", destinationSession: "builder@lab", body: "Wait for vendor", nudge: false });
+      repo.update({ qitemId: row.qitemId, actorSession: "builder@lab", state: "blocked", blockedOn: "external:vendor",
+        transitionNote: "continuation: Read the vendor's reply." });
+      db.prepare("UPDATE queue_transitions SET ts='2027-01-01T00:00:00Z' WHERE qitem_id=? AND state='blocked'").run(row.qitemId);
+      const projector = new ViewProjector(db, bus, { now: () => new Date("2027-01-02T12:00:00Z") });
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("viewProjector" as never, projector); c.set("eventBus" as never, bus); await next(); });
+      app.route("/api/views", viewsRoutes());
+      const { deps } = makeDeps();
+      deps.clientFactory = () => ({ get: async (url: string) => {
+        const response = await app.request(url); return { status: response.status, data: await response.json() };
+      } }) as ReturnType<ViewDeps["clientFactory"]>;
+      const before = db.prepare("SELECT total_changes() AS changes").get(), seq = bus.maxSeq();
+      const program = createProgram({ viewDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "view", "show", "held", "--external-older-than", "24h", "--rig", "lab", "--json"]);
+      expect(JSON.parse(logs.at(-1)!)).toMatchObject({ rowCount: 1, rows: [expect.objectContaining({ qitem_id: row.qitemId })],
+        externalAgeFilter: { olderThanSeconds: 86400, unknownStartsIncluded: true } });
+      expect(db.prepare("SELECT total_changes() AS changes").get()).toEqual(before);
+      expect(bus.maxSeq()).toBe(seq);
+    } finally { db.close(); }
+  });
+
   it("show GETs /api/views/<viewName> with rig + limit query", async () => {
     const { deps, calls } = makeDeps({
       routes: { "GET /api/views/recently-active?rig=product-lab&limit=50": { status: 200, data: { rowCount: 0 } } },

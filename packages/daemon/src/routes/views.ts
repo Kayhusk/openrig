@@ -30,7 +30,7 @@ export function viewsRoutes(): Hono {
     if (err instanceof ViewProjectorError) {
       const status = err.code === "view_not_found" ? 404
         : err.code === "view_name_reserved" ? 409
-        : err.code === "view_query_failed" ? 400
+        : err.code === "view_query_failed" || err.code === "invalid_view_filter" ? 400
         : 500;
       return c.json({ error: err.code, message: err.message }, status as 200);
     }
@@ -121,6 +121,7 @@ export function viewsRoutes(): Hono {
     // S27 — the execution view scopes by mission (release-scoped default derived
     // in the module; --mission widens/narrows).
     const mission = c.req.query("mission") || undefined;
+    const age = c.req.query("externalOlderThanSeconds");
     try {
       let project;
       let cataloguedProjectIds: string[] | undefined;
@@ -131,7 +132,8 @@ export function viewsRoutes(): Hono {
         if (project) cataloguedProjectIds = listProjects(c).projects.flatMap(projectIds);
       } catch (err) { return projectReadResponse(err); }
       // The request's signal aborts when the client closes the connection first, so an abandoned execution read stops.
-      const result = await getProjector(c).show(viewName, { rig, limit, mission, project, cataloguedProjectIds, signal: c.req.raw.signal });
+      const result = await getProjector(c).show(viewName, { rig, limit, mission, project, cataloguedProjectIds, signal: c.req.raw.signal,
+        ...(age !== undefined ? { externalOlderThanSeconds: Number(age) } : {}) });
       return c.json(result);
     } catch (err) {
       return errorResponse(c, err);

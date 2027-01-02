@@ -207,6 +207,23 @@ the count is unknown. Row creation and last-update times are never substitutes.
 The view preserves its existing filters and ordering. Reading it creates no work
 and wakes nobody because a park is old or has been re-armed often.
 
+`rig view show held --external-older-than 168h` narrows the read to current
+`external:` parks older than the age you choose. Use seconds, minutes or hours
+(`s`, `m`, `h`; a bare number is seconds). The age comes from `startedAt`, even
+when only the re-arm count is unknown. An unknown start stays visible with its
+existing `park_history` reason, rather than being guessed or silently omitted;
+the response's `externalAgeFilter.unknownStartsIncluded` names that choice.
+Known starts exactly at the chosen age are not older. The age filter runs before
+`--limit`, and the existing rig and fixture filters still apply. Other views do
+not accept this option. A CLI connected to a daemon that does not confirm the
+filter reports `external_age_filter_unconfirmed` instead of printing unfiltered
+rows as a filtered result.
+
+An `external:` park with no continuation text is still accepted, with an
+`external_park_without_continuation` advisory pointing to `queue-handoff`.
+The advisory checks absence of text only. It does not judge the prose or require
+a timer; an event-only wait remains valid.
+
 ## Reconciliation with prior art
 
 | ours | herdr (`src/detect/mod.rs:11`) | omnigent (`schemas.py:2767`) |

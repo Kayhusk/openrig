@@ -48,6 +48,7 @@ export interface ViewQueryResult {
   generatedAt: string;
   rows: Record<string, unknown>[];
   rowCount: number;
+  externalAgeFilter?: { olderThanSeconds: number; unknownStartsIncluded: true };
 }
 
 interface ViewShowOptions {
@@ -59,6 +60,8 @@ interface ViewShowOptions {
   cataloguedProjectIds?: readonly string[];
   /** The execution view's caller: an aborted signal skips a queued build and stops a running one at its next window. */
   signal?: AbortSignal;
+  /** Held only: external parks older than this caller-chosen age, plus explicitly unknown starts. */
+  externalOlderThanSeconds?: number;
 }
 
 export interface CustomView {
@@ -145,6 +148,10 @@ export class ViewProjector {
   show(viewName: string, opts?: ViewShowOptions): ViewQueryResult | Promise<ViewQueryResult>;
   show(viewName: string, opts?: ViewShowOptions): ViewQueryResult | Promise<ViewQueryResult> {
     const limit = Math.max(1, Math.min(opts?.limit ?? 100, 1000));
+    const age = opts?.externalOlderThanSeconds;
+    if (age !== undefined && (viewName !== "held" || !Number.isSafeInteger(age) || age <= 0)) {
+      throw new ViewProjectorError("invalid_view_filter", "externalOlderThanSeconds is a positive integer age for the held view only");
+    }
     // S27 — the execution view is document-shaped (rows = [one JSON document])
     // and derives from fs/git/build-info legs beyond this class's SQL, so it
     // dispatches to its own module through the wired deps.
@@ -169,7 +176,7 @@ export class ViewProjector {
       return job;
     }
     if ((BUILT_IN_VIEW_NAMES as readonly string[]).includes(viewName)) {
-      return this.runBuiltIn(viewName as BuiltInViewName, opts?.rig, limit);
+      return this.runBuiltIn(viewName as BuiltInViewName, opts?.rig, limit, age);
     }
     const custom = this.getCustomView(viewName);
     if (!custom) {
@@ -192,11 +199,32 @@ export class ViewProjector {
     return { builtIn: [...BUILT_IN_VIEW_NAMES], custom: this.listCustomViews() };
   }
 
-  private runBuiltIn(name: BuiltInViewName, rig: string | undefined, limit: number): ViewQueryResult {
+  private runBuiltIn(name: BuiltInViewName, rig: string | undefined, limit: number, externalOlderThanSeconds?: number): ViewQueryResult {
     const fixtureClause = fixtureExclusionClause();
     const rigClause = rig ? `AND (destination_session LIKE ? ESCAPE '\\' OR source_session LIKE ? ESCAPE '\\')` : "";
     const rigPattern = rig ? `%@${rig.replace(/[\\%_]/g, "\\$&")}` : undefined;
     const rigParams: unknown[] = rigPattern ? [rigPattern, rigPattern] : [];
+
+    if (name === "held" && externalOlderThanSeconds !== undefined) {
+      const generatedAt = this.now();
+      this.parkHistory ??= new QueueTransitionLog(this.db);
+      // Filter before limiting. Iterate candidates rather than loading the entire held queue; history is the
+      // existing read-only derivation, not ts_updated (notes and re-arms must not make an old park young).
+      const candidates = this.db.prepare(`SELECT qitem_id, source_session, destination_session, state, blocked_on, ts_updated, body
+        FROM queue_items WHERE state = 'blocked' AND blocked_on GLOB 'external:*'
+          AND ${fixtureClause} ${rigClause} ORDER BY ts_updated DESC, qitem_id DESC`);
+      const rows: Record<string, unknown>[] = [];
+      for (const row of candidates.iterate(...rigParams) as Iterable<Record<string, unknown>>) {
+        const history = this.parkHistory.currentParkHistory(String(row.qitem_id));
+        // A known start is usable even when only wake/re-arm history is unknown. A missing start stays unknown,
+        // visible as such beside the older parks; it never acquires an age from a row timestamp.
+        if (history.startedAt !== null && (generatedAt.getTime() - Date.parse(history.startedAt)) / 1000 <= externalOlderThanSeconds) continue;
+        rows.push({ ...row, park_history: history });
+        if (rows.length >= limit) break;
+      }
+      return { viewName: name, generatedAt: generatedAt.toISOString(), rows, rowCount: rows.length,
+        externalAgeFilter: { olderThanSeconds: externalOlderThanSeconds, unknownStartsIncluded: true } };
+    }
 
     // S04 — the pickup lens post-processes through the ONE shared derivation rule
     // (derivePickup), never a second SQL copy of it: claimed live rows, oldest claim first,

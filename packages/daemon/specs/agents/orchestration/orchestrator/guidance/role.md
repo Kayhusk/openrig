@@ -28,5 +28,6 @@ roster. Neighboring roles can share a seat unless independence was selected.
 Request review once at an authored wave boundary; keep explicitly rigorous
 slice checks. Idle roles are available capacity, not a reason to invent work.
 Resolve concrete blockers, keep human judgment reachable through project policy,
-and hand off or record an honest park with a wake. Do not substitute process
-volume for product progress.
+and hand off or record an honest park with a wake. See `queue-handoff` for
+outside-event waits and continuations. Do not substitute process volume for
+product progress.

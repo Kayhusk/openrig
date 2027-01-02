@@ -268,7 +268,8 @@ describe("queue routes", () => {
     const gate = await create({ destinationSession: "worker@rig", body: "Wait for outside event", blockedOn: "external:release", nudge: false });
     expect(gate.status).toBe(201);
     expect(await gate.json()).toMatchObject({ state: "blocked", blockedOn: "external:release", parkWarning: null,
-      advisories: [expect.objectContaining({ code: "park_without_wake" })] });
+      advisories: expect.arrayContaining([expect.objectContaining({ code: "park_without_wake" }),
+        expect.objectContaining({ code: "external_park_without_continuation" })]) });
   });
 
   it("does not confirm a repeating timer that replaced the one-shot timer before the create response", async () => {
@@ -681,7 +682,7 @@ describe("queue routes", () => {
     });
 
     it("leaves typed gates, blank blockers and person addresses without the new warning", async () => {
-      const gate = await post(await claimed(), { state: "blocked", blockedOn: "external:other-host/fc-4868", transitionNote: "parked" });
+      const gate = await post(await claimed(), { state: "blocked", blockedOn: "external:other-host/fc-4868", transitionNote: "continuation: parked" });
       expect(gate.status).toBe(200);
       expect(gate.body.advisories).toEqual([expect.objectContaining({ code: "park_without_wake" })]);
 
@@ -975,6 +976,32 @@ describe("queue routes", () => {
       return row.qitemId;
     }
 
+    it.each([[undefined, undefined], ["continuation: ", 600], ["continuation:   \n", undefined]])("accepts an external park with empty continuation %s and timer %s", async (transitionNote, wakeAfterSeconds) => {
+      const id = await claimed();
+      const response = await post(id, { state: "blocked", blockedOn: "external:vendor-reply", transitionNote, wakeAfterSeconds });
+      expect(response.status).toBe(200);
+      const result = await response.json();
+      expect(result).toMatchObject({ state: "blocked", blockedOn: "external:vendor-reply" });
+      expect(result.advisories).toEqual(expect.arrayContaining([expect.objectContaining({
+        code: "external_park_without_continuation", message: expect.stringContaining("queue-handoff"),
+      })]));
+      expect(queueRepo.getParkWakeStatus(id)?.live ?? false).toBe(wakeAfterSeconds !== undefined);
+    });
+
+    it("does not judge continuation prose, and retains it across a re-arm", async () => {
+      const id = await claimed();
+      for (const body of [
+        { state: "blocked", blockedOn: "external:vendor-reply", transitionNote: "continuation: wait" },
+        { state: "blocked", blockedOn: "external:vendor-reply", wakeAfterSeconds: 600 },
+      ]) {
+        const response = await post(id, body);
+        expect(response.status).toBe(200);
+        expect((await response.json()).advisories ?? []).not.toEqual(expect.arrayContaining([
+          expect.objectContaining({ code: "external_park_without_continuation" }),
+        ]));
+      }
+    });
+
     it("a later wake on the same blocker arms a timer, and the row shows it", async () => {
       // The reporter's two calls: parked on an external gate with no wake, then the same blocker with --wake-after 10m.
       const id = await claimed();
@@ -989,7 +1016,7 @@ describe("queue routes", () => {
 
     it("with no wake, the park lands and its reply says no wake is set; with any wake, it says nothing", async () => {
       const id = await claimed();
-      const parked = await post(id, { state: "blocked", blockedOn: "external:some-gate", transitionNote: "parked without a wake" });
+      const parked = await post(id, { state: "blocked", blockedOn: "external:some-gate", transitionNote: "continuation: parked without a wake" });
       expect(parked.status).toBe(200);
       const parkedBody = await parked.json() as Record<string, any>;
       expect(parkedBody).toMatchObject({ state: "blocked", blockedOn: "external:some-gate" });

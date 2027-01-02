@@ -483,6 +483,15 @@ export function queueRoutes(opts: {
         : `No wake is set for this park: nothing wakes ${item.destinationSession} on a timer while ${item.qitemId} waits on ${item.blockedOn}. To add one, park it again with --wake-after <duration> (or --wake-watchdog <job-id>). When ${item.blockedOn} clears, rig queue resolve ${item.qitemId} --decision <evidence> unparks it.`,
     };
   }
+  /** An external wait stays accepted, including without a timer. Only absence of text is checked, never its prose. */
+  function externalParkContinuationAdvisory(repo: QueueRepository, item: QueueItem) {
+    if (item.state !== "blocked" || !item.blockedOn?.startsWith("external:")) return null;
+    try {
+      if (repo.currentParkContinuation(item.qitemId)?.trim()) return null;
+      return { code: "external_park_without_continuation", qitemId: item.qitemId,
+        message: "This external park has no recorded continuation. The park is accepted. Read the queue-handoff skill: use --continuation to name the outside event, who or what reports it, and what resumes then; --evidence-ref can point to its source." };
+    } catch { return null; } // An optional advisory must not turn a committed park into a failed write.
+  }
   /** Whether the park check found that this daemon can't read the item's host at all: an ssh or pull-only entry, or an
    *  unreadable registry. Only about the blocker the row waits on. */
   function remoteBlockerUncheckable(item: QueueItem, check: Awaited<ReturnType<typeof remoteBlockerParkCheck>>): boolean {
@@ -2319,6 +2328,7 @@ export function queueRoutes(opts: {
       const advisories = [destinationAdvisory(c, responseItem.destinationSession), reachabilityAdvisory(c, responseItem),
         sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
         parkRequested ? parkWithoutWakeAdvisory(responseItem, remoteBlocker) : null,
+        parkRequested ? externalParkContinuationAdvisory(getRepo(c), responseItem) : null,
         parkRequested ? remoteBlockerUnknownAdvisory(getRepo(c), responseItem, remoteBlocker) : null,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.
         routeNotKept && !responseItem.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null,
@@ -2969,6 +2979,7 @@ export function queueRoutes(opts: {
       });
       const noteOnly = body.state === undefined && typeof body.transitionNote === "string" && body.transitionNote.trim().length > 0;
       const advisories = [target.advisory ?? null, body.state === "blocked" ? parkWithoutWakeAdvisory(item, remoteBlocker) : null,
+        body.state === "blocked" ? externalParkContinuationAdvisory(getRepo(c), item) : null,
         body.state === "blocked" ? blankBlockerAdvisory(item) : null, body.state === "blocked" ? blockerNoLocalItemAdvisory(getRepo(c), item) : null,
         remoteBlockerUnknownAdvisory(getRepo(c), item, remoteBlocker),
         noteOnly ? noteWithoutWakeAdvisory(getRepo(c), item, actorSession) : null, ...unstoredAdvisories(body, item),

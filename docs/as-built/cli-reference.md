@@ -754,7 +754,7 @@ rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
 |---|---|---|
 | `rig view` | — | — |
 | `rig view list` | — | `--json` |
-| `rig view show <viewName>` | — | `--rig <rig>`<br>`--limit <n>`<br>`--mission <id>`<br>`--project <name>`<br>`--json` |
+| `rig view show <viewName>` | — | `--rig <rig>`<br>`--limit <n>`<br>`--external-older-than <duration>` (held only)<br>`--mission <id>`<br>`--project <name>`<br>`--json` |
 | `rig view register` | — | `--name <name>` **required**<br>`--definition <sql>` **required**<br>`--session <session>` **required**<br>`--json` |
 
 ### terminal
