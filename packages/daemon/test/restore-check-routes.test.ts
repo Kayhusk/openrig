@@ -288,7 +288,9 @@ profiles:
   // restores the snapshot's own nodes and skips the later seat, so restore-check uses the same membership: the later
   // seat's startup inputs don't block, and nothing says it's brought back. Its readiness keeps the existing red for a
   // seat with no canonical session identity.
-  it.each([["saved", true], ["missing", false]] as const)("reads a seat added after a kept pre-roster snapshot as left, with its startup context %s", async (_label, saved) => {
+  it.each([
+    ["saved without a recipe", true, false], ["saved with a recipe", true, true], ["missing", false, false],
+  ] as const)("reads a seat added after a kept pre-roster snapshot as left, with its startup context %s", async (_label, saved, recipe) => {
     const rig = rigRepo.createRig("pre-roster");
     const node = rigRepo.addNode(rig.id, "seat", { runtime: "terminal" });
     const session = sessionRegistry.registerSession(node.id, "seat@pre-roster");
@@ -296,17 +298,29 @@ profiles:
     sessionRegistry.updateStartupStatus(session.id, "ready");
     insertStartupContextRow(db, node.id, { runtime: "terminal" });
     const snapshot = seedCurrentSnapshot(rig.id);
-    const late = rigRepo.addNode(rig.id, "late", { runtime: "terminal" });
+    const late = rigRepo.addNode(rig.id, recipe ? "dev.late" : "late", { runtime: "terminal" });
     if (saved) insertStartupContextRow(db, late.id, { runtime: "terminal" });
-
+    if (recipe) {
+      // Today's explicit-fresh selection resolves through a real retained terminal recipe.
+      db.prepare("UPDATE nodes SET launch_recipe_json=? WHERE id=?").run(JSON.stringify({
+        version: 1, rigRoot: openRigHome, rigSpec: { version: "0.2", name: rig.name, pods: [
+          { id: "dev", label: "Dev", members: [{ id: "late", agentRef: "builtin:terminal", runtime: "terminal", profile: "default", cwd: openRigHome }] },
+        ] },
+      }), late.id);
+    }
+    const before = db.serialize();
     const body = await (await app.request("/api/restore-check?rig=pre-roster&noQueue=true&noHooks=true")).json();
 
     expect(body.checks.find((c: { check: string }) => c.check.endsWith(".restore-preconditions")).evidence).toContain(`Snapshot ${snapshot.id}`);
-    expect(body.checks.find((c: { check: string }) => c.check === "seat.late.readiness")).toMatchObject({ status: "red", evidence: "Missing canonical session identity" });
-    expect(body.checks.find((c: { check: string }) => c.check === "seat.late.startup-context")).toMatchObject(saved
-      ? { status: "green" }
+    expect(body.checks.find((c: { check: string }) => c.check === `seat.${late.logicalId}.readiness`)).toMatchObject({ status: "red", evidence: "Missing canonical session identity" });
+    const startup = body.checks.find((c: { check: string }) => c.check === `seat.${late.logicalId}.startup-context`);
+    expect(startup).toMatchObject(recipe ? { status: "green" } : saved
+      ? { status: "yellow", evidence: expect.stringContaining("using the saved startup files, actions and guidance") }
       : { status: "yellow", evidence: expect.stringContaining("Restore doesn't launch this seat (it isn't in the roster this restore uses") });
+    if (saved && !recipe) expect(startup.evidence).toContain("late has no launch recipe");
+    if (recipe) expect(startup.evidence).not.toContain("couldn't be resolved");
     expect(body.checks.some((c: { evidence: string }) => c.evidence.includes("brings it back"))).toBe(false);
+    expectSameBytes(db.serialize(), before);
   });
 
   it.each(["configured", "legacy"])("resolves the spec root and probes the SQLite queue store for %s shared-docs", async (layout) => {

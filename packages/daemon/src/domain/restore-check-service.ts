@@ -455,8 +455,8 @@ export class RestoreCheckService {
         // the restore-readiness caveat signal: a running/ready seat whose startup
         // context is missing/unrestorable is ready_with_caveats, not ready. So we
         // compute ONLY checkStartupContext for every seat and feed it to the rig
-        // rollup (rigChecks); it is emitted to the top-level `checks` only when we
-        // are not skipping (full, --ready/includeReady, or a non-ready seat).
+        // rollup (rigChecks). Default compact omits its green detail, but emits
+        // non-green startup-context evidence so warnings stay visible (#6046).
         const omitReadyDetail = opts.compact && !opts.includeReady && readinessCheck.status === "green";
 
         const startupContextCheck = this.checkStartupContext(node, rig.name, notRestored);

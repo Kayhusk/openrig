@@ -215,10 +215,10 @@ describe("OPR.0.4.0.29 — restore-check compact via service", () => {
 
   // OPR.0.4.0.29 code-review BLOCKING forward-fix (qitem-...52809188): the DEFAULT
   // compact path the QA proof actually ran (rig restore-check, NOT --ready). Default
-  // compact omits ready-seat DETAIL from the emitted output (token-safe), but the
-  // summary must STILL detect the caveat -- a snapshot-backed running/ready seat with
+  // compact skips the rest of ready-seat detail, but emits yellow startup-context
+  // evidence (#6046) and counts the caveat: a snapshot-backed running/ready seat with
   // a missing startup context is ready_with_caveats, not ready. The includeReady test
-  // above is necessary but insufficient: it masks the default-compact detail skip.
+  // above is necessary but insufficient: default compact must retain the warning too.
   it("AC-7: DEFAULT compact (no includeReady) still counts a running/ready seat's yellow caveat as ready_with_caveats", () => {
     // nodeId set so the real getStartupContext-missing path produces the yellow
     // startup-context caveat. Clean deps so it is the ONLY non-green seat signal.
@@ -237,8 +237,12 @@ describe("OPR.0.4.0.29 — restore-check compact via service", () => {
     expect(rig.caveatNodes).toBe(1);
     expect(result.classCounts.ready_with_caveats).toBe(1);
     expect(result.classCounts.ready).toBe(0);
-    // Token-safe: default compact does NOT dump the ready seat's detail rows.
-    expect(result.checks.some((c) => c.check.endsWith(".startup-context"))).toBe(false);
+    // Keep the actionable warning visible while still skipping unrelated ready-seat detail.
+    expect(result.checks).toContainEqual(expect.objectContaining({
+      check: "seat.dev-impl@test-rig.startup-context", status: "yellow",
+      evidence: expect.stringContaining("Persisted startup context missing"),
+    }));
+    expect(result.checks.some(c => /\.(transcript|resume-path|queue-store|hooks)$/.test(c.check))).toBe(false);
   });
 
   // OPR.0.4.0.29 code-review BLOCKING (qitem-...4f06e820): AC-4/FR-3 require the
@@ -275,13 +279,12 @@ describe("OPR.0.4.0.29 — restore-check compact via service", () => {
     expect(ready.classCounts.ready).toBe(0);
   });
 
-  // OPR.0.4.0.29 rev1-r2 BLOCKING (qitem-...f13fc5b4): no-false-ready. A skipped
-  // (computed-but-not-emitted) ready-seat startup-context caveat must STILL drive
-  // the top-level verdict/readiness/counts, or default compact reports a false
-  // top-level ready/restorable while the same payload admits a ready_with_caveats
-  // rig. Clean host (green daemon + green host-infra declaration) so the ONLY
-  // non-green signal is the hidden startup-context caveat.
-  it("AC-4 / no-false-ready: a hidden ready-seat caveat drives the top-level verdict/readiness in default compact", () => {
+  // OPR.0.4.0.29 rev1-r2 BLOCKING (qitem-...f13fc5b4): no-false-ready. A
+  // ready-seat startup-context caveat must drive the top-level verdict/readiness/counts
+  // as well as being visible (#6046), or default compact reports a false ready/restorable.
+  // Clean host (green daemon + green host-infra declaration) so the ONLY non-green
+  // signal is the startup-context caveat; other ready-seat detail remains skipped.
+  it("AC-4 / no-false-ready: a visible ready-seat caveat drives the top-level verdict/readiness in default compact", () => {
     const caveatNode = { ...makeReadyNode("dev.impl"), nodeId: "node-caveat" } as NodeInventoryEntry;
     const hostInfra = JSON.stringify({ schemaVersion: 1, daemonBootstrap: { mechanism: "launchd", declared: true }, supportingInfra: [] });
     const deps: RestoreCheckDeps = {
@@ -302,7 +305,11 @@ describe("OPR.0.4.0.29 — restore-check compact via service", () => {
     // Rollup + classCounts agree.
     expect(result.classCounts.ready_with_caveats).toBe(1);
     expect(result.classCounts.ready).toBe(0);
-    // AC-4 preserved: the startup-context detail ROW is still not emitted.
-    expect(result.checks.some((c) => c.check.endsWith(".startup-context"))).toBe(false);
+    // The visible row and top-level assessment must agree; other detail stays skipped.
+    expect(result.checks).toContainEqual(expect.objectContaining({
+      check: "seat.dev-impl@test-rig.startup-context", status: "yellow",
+      evidence: expect.stringContaining("Persisted startup context missing"),
+    }));
+    expect(result.checks.some(c => /\.(transcript|resume-path|queue-store|hooks)$/.test(c.check))).toBe(false);
   });
 });
