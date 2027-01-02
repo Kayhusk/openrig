@@ -11,6 +11,9 @@
 // matches `rig specs add` shape (regular files only; no symlinks).
 
 import { Command } from "commander";
+import { DaemonGuardError } from "../daemon-reachability.js";
+import { statusGuardCode } from "../daemon-lifecycle.js";
+import { renderDaemonGuardError } from "../cli-error.js";
 import {
   cpSync,
   existsSync,
@@ -30,10 +33,10 @@ import { assertSafeInstallRef, assertTreeHasNoSymlinks, assertDestinationNamespa
 import { addGitContext, inspectGitContext, updateGitContext } from "../lib/context-git.js";
 import { ConfigStore } from "../config-store.js";
 import { DaemonClient, formatDaemonHostForUrl } from "../client.js";
-import { enumArg, renderCaughtTransportError } from "../cli-error.js";
+import { enumArg, renderCaughtTransportError, writeStdout } from "../cli-error.js";
 import { getDaemonStatus, getDaemonUrl, startDaemon, statusGuardMessage } from "../daemon-lifecycle.js";
 import { daemonMayAnswer } from "../daemon-reachability.js";
-import { resolveWorkPosition, type WorkInstallPlan } from "../lib/work-install.js";
+import { readWorkInstallPiece, resolveWorkPosition, resolveWorkProject, type WorkInstallPlan } from "../lib/work-install.js";
 import { composeWorlds, worldContentLines, type WorldContent, type WorldWork } from "../lib/world-content.js";
 import {
   reconcileSkillLoadout,
@@ -122,6 +125,9 @@ interface PreviewWire {
 
 /** A write the OS refused for this process: a sandboxed seat's writable roots don't include the topology tree. */
 const WRITE_REFUSED_CODES = new Set(["EPERM", "EACCES", "EROFS"]);
+
+/** A project id the profile route takes (its bounded segment, as the route checks it). */
+const PROFILE_PROJECT_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 function assertLocalGitClient(client: DaemonClient): void {
   if (!["127.0.0.1", "localhost", "[::1]"].includes(new URL(client.baseUrl).hostname)) {
@@ -353,13 +359,14 @@ Examples:
       // replacement's when it's replaced), then the project's install.worlds. A world that couldn't be delivered is named.
       const worldContent = opts.deliver ? await deliverWorlds(result, opts.runtime) : undefined;
       if (worldContent?.some((world) => world.error)) process.exitCode = 1;
+      const delivery = opts.deliver ? result.pieces.map(readWorkInstallPiece) : [];
+      const deliveryWarnings = [...result.warnings, ...delivery.flatMap((entry) => entry.warnings)];
       if (opts.json) {
         const output = opts.deliver
           ? {
               ...result,
-              pieces: result.pieces.map((piece) => piece.exists
-                ? { ...piece, content: readFileSync(piece.path, "utf8") }
-                : piece),
+              pieces: delivery.map((entry) => entry.piece),
+              warnings: deliveryWarnings,
               worldContent,
               ...(skillLoadout ? { skillLoadout, skillProjection } : {}),
             }
@@ -368,13 +375,13 @@ Examples:
         return;
       }
       if (opts.deliver) {
-        for (const planned of result.pieces) {
+        for (const { piece: planned } of delivery) {
           if (!planned.exists) {
             console.log(`=== ${planned.address} (absent: ${planned.path}) ===`);
             continue;
           }
           console.log(`=== ${planned.altitude} ${planned.address} ===`);
-          console.log(readFileSync(planned.path, "utf8"));
+          console.log(planned.content);
         }
         for (const line of worldContentLines(worldContent ?? [])) console.log(line);
         printWorkInstallSelectors(result, (opts.topology ?? "").split(",").map((id) => id.trim()).filter(Boolean));
@@ -386,7 +393,7 @@ Examples:
           if (skillProjection.freshLaunchRequired) console.log("skills  fresh seat process required to observe changed ambient skills");
           if (!opts.applySkills) console.log("skills  read-only; add --apply-skills to reconcile");
         }
-        for (const warning of result.warnings) console.error(`Warning: ${warning}`);
+        for (const warning of deliveryWarnings) console.error(`Warning: ${warning}`);
         return;
       }
       const selectedByLabels: Record<string, string> = {
@@ -434,7 +441,7 @@ Examples:
     }
     if (!daemonMayAnswer(status)) {
       // B8-1b: epistemic-matched language via the one helper (down ≠ busy).
-      const gm = statusGuardMessage(status); throw new Error(`${gm.fact} ${gm.action}`);
+      throw new DaemonGuardError(statusGuardMessage(status), statusGuardCode(status));
     }
     return deps.clientFactory(getDaemonUrl(status));
   }
@@ -497,9 +504,10 @@ Examples:
   async function rigSeats(rig: string): Promise<RigSeat[] | { unavailable: string }> {
     try {
       const client = await getClient();
-      const rigs = await client.get<Array<{ rigId: string; name: string }>>("/api/ps");
+      // The daemon's rig list is enough to resolve a name; /api/ps also builds every seat's projection.
+      const rigs = await client.get<Array<{ id: string; name: string }>>("/api/rigs");
       if (rigs.status !== 200 || !Array.isArray(rigs.data)) return { unavailable: `the daemon's rig list returned HTTP ${rigs.status}` };
-      const ids = rigs.data.filter((entry) => entry.name === rig).map((entry) => entry.rigId);
+      const ids = rigs.data.filter((entry) => entry.name === rig).map((entry) => entry.id);
       if (ids.length !== 1) return { unavailable: ids.length ? `${ids.length} rigs are named ${rig}` : `the daemon has no rig named ${rig}` };
       const nodes = await client.get<Array<{ logicalId: string; podNamespace?: string | null; canonicalSessionName: string | null }>>(
         `/api/rigs/${encodeURIComponent(ids[0]!)}/nodes`);
@@ -625,7 +633,7 @@ Examples:
           console.log(`${e.relativePath.padEnd(36)} ${e.name.padEnd(24)} v${String(e.version).padEnd(6)} ${(e.taxonomy ?? "—").padEnd(8)} ${String(e.files.length).padStart(2)} files  ~${String(e.derivedEstimatedTokens).padStart(6)} tokens  ${e.sourceType}  ${e.sourcePath}`);
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -661,7 +669,7 @@ Examples:
           if (f.summary) console.log(`    ${f.summary}`);
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -691,7 +699,7 @@ Examples:
         console.log("# ---");
         console.log(preview.bundleText);
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -721,7 +729,7 @@ Examples:
             throw new Error(res.data?.message ?? res.data?.error ?? `Daemon returned HTTP ${res.status} for resolve-address`);
           }
           if (opts.json) console.log(JSON.stringify(res.data, null, 2));
-          else console.log(res.data.text);
+          else writeStdout(res.data.text ?? "");
           return;
         }
         let entry: ContextPackEntryWire;
@@ -737,7 +745,7 @@ Examples:
               throw new Error(res.data?.message ?? res.data?.error ?? `Daemon returned HTTP ${res.status} for resolve-address`);
             }
             if (opts.json) console.log(JSON.stringify(res.data, null, 2));
-            else process.stdout.write(res.data.text ?? "");
+            else writeStdout(res.data.text ?? "");
             return;
           }
           if (exact.status === 400) throw new Error(exact.data?.message ?? `Unsafe context pack ref '${nameOrRef}'.`);
@@ -758,9 +766,9 @@ Examples:
           console.error(`Warning: ${bundle.missingFiles.length} file(s) referenced by manifest are missing on disk.`);
           for (const m of bundle.missingFiles) console.error(`  - ${m.path} (role: ${m.role})`);
         }
-        console.log(bundle.bundleText);
+        writeStdout(bundle.bundleText);
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -797,6 +805,42 @@ Examples:
         if (opts.rig !== undefined) params.set("rig", opts.rig);
         if (opts.seat !== undefined) params.set("seat", opts.seat);
         if (opts.project !== undefined) params.set("project", opts.project);
+        else if (opts.mission !== undefined) {
+          // #5775 keeps a profile that names no project on workspace.slices_root, and so does this whenever that walk can serve the
+          // mission. Only when it can't (the mission isn't there) does a scoped profile take the project work-install selects (the
+          // seat's rig, else the working directory), when that project has the mission, and it says so. Neither has it: the request
+          // goes as before, and the warning names the --project to pass.
+          // Only for this home's own daemon: this home's paths say nothing about another daemon's workspace, whether it's on another
+          // host or another home on this machine (a loopback address alone doesn't say which). The client's bounded identity read
+          // (/healthz's selfHostId against this home's recorded origin) decides; a mismatch, or an identity that can't be read,
+          // sends the profile as it is, project-less.
+          const store = new ConfigStore();
+          const slicesRoot = String(store.resolveWithSource("workspace.slices_root").value);
+          if (!existsSync(join(slicesRoot, opts.mission)) && await client.localInstanceId() !== undefined) {
+            const selection = resolveWorkProject({
+              workspaceRoot: String(store.resolveWithSource("workspace.root").value),
+              catalogPath: String(store.resolveWithSource("workspace.catalog_path").value),
+              cwd: process.cwd(),
+              ...(process.env["OPENRIG_SESSION_NAME"] ? { sessionName: process.env["OPENRIG_SESSION_NAME"] } : {}),
+            }, []);
+            const chosen = "error" in selection || selection.selectedBy === "workspace" || !selection.projectId ? null : selection;
+            // An id the profile request can't carry (its bounded segment) is said, and the request goes as before.
+            const carried = chosen && PROFILE_PROJECT_SEGMENT.test(chosen.projectId!) ? chosen : null;
+            if (chosen && !carried) {
+              console.error(`Warning: mission '${opts.mission}' isn't under ${slicesRoot}; the selected project's id '${chosen.projectId}' isn't one a request can carry, so none was sent: pass --project.`);
+            } else if (carried && existsSync(join(carried.missionsRoot, opts.mission))) {
+              params.set("project", carried.projectId!);
+              console.error(`Note: mission '${opts.mission}' isn't under ${slicesRoot}; using project '${carried.projectId}' (selected by ${carried.selectedBy}, as work-install selects it).`);
+            } else {
+              // Why no project was chosen, in the selection's own words, then what to pass.
+              const why = "error" in selection ? ` (${selection.error.code}: ${selection.error.message})` : "";
+              const pass = carried ? `the selected project is '${carried.projectId}', which doesn't have it either: pass --project <the project that has it>`
+                : "error" in selection && selection.error.candidates?.length ? `pass --project, one of: ${selection.error.candidates.join(", ")}`
+                : "pass --project <the project that has it>";
+              console.error(`Warning: mission '${opts.mission}' isn't under ${slicesRoot}${why}; ${pass}.`);
+            }
+          }
+        }
         if (opts.mission !== undefined) params.set("mission", opts.mission);
         if (opts.slice !== undefined) params.set("slice", opts.slice);
         const res = await client.get<{
@@ -847,7 +891,7 @@ Examples:
           console.log("");
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });

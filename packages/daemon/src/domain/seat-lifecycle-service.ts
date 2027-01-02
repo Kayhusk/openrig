@@ -1,3 +1,4 @@
+import { isStandbyStopReason } from "./seat-standby.js";
 import { readPlatformEnv } from "./platform-env.js";
 import { claudePostureFlag } from "../adapters/yolo-mode.js";
 import { earlierHandoverSuccessorQuery } from "../db/migrations/200_sessions_earlier_handover_origin.js";
@@ -8,6 +9,7 @@ import { resolveLaunchWrapperArgv } from "./seat-launch-environment.js";
 import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 import { readClaudePermissionRules, validateClaudePermissionRules } from "./claude-permission-rules.js";
 import { claudeAutoModeAdvisories, readClaudeAutoMode, validateClaudeAutoMode } from "./claude-auto-mode.js";
+import { readClaudeDeniedMcpServers, validateClaudeDeniedMcpServers } from "./claude-denied-mcp-servers.js";
 import { clearCodexMemberPermissions, codexRigReach, codexRigReachWarning, readCodexMemberPermissions, validateCodexMemberPermissions, type CodexProfileObserver } from "./codex-member-permissions.js";
 import { seatRigReachPaths } from "./seat-launch-environment.js";
 import { parseTerminalPolicy, TerminalPolicyRefusal, TerminalPolicyStore, type TerminalAction } from "./terminal-policy.js";
@@ -75,6 +77,7 @@ import {
 import { CommunityHarnessRuntimeAdapter, seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
 import { seatRecordedCommunityHarness, sessionCommunityHarnessSelect } from "./session-registry.js";
 import { seatLaunchAdditionsReport } from "./seat-launch-additions.js";
+import { claudeSideloadEnabled } from "./claude-core-plugin-env.js";
 import { seatSkillPaths } from "./seat-skill-storage.js";
 import { neverStarted, recordStopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
@@ -180,6 +183,9 @@ interface ResolvedSeat {
 /** Setting writes can address either a legacy seat name or one immutable node ID. */
 export type SeatSettingTarget = { seatRef: string; nodeId?: never } | { nodeId: string; seatRef?: never };
 
+/** Where a stop is when its caller's own check runs: before any signal, or after this stop has signalled the seat's pane. */
+export type StopEffectPhase = "before_signal" | "signalled";
+
 export interface SeatRefusal {
   ok: false;
   code:
@@ -235,6 +241,7 @@ export interface SeatRefusal {
     | "guard_unavailable"
     | "guard_target_changed"
     | "selection_changed"
+    | "pane_option_unrestored"
     | "stop_uncertain"
     | "scope_stop_failed"
     | "missing_permissions_to"
@@ -247,6 +254,8 @@ export interface SeatRefusal {
     | "env_expectation_conflict"
     /** #3253: an explicit fresh launch whose process limit can't be applied, refused before anything is stopped. */
     | ProcessLimitsCode
+    /** The machine's own hold (host-hold.ts): a fresh launch refused before anything is stopped; retryable. */
+    | "host_hold"
     | "runtime_home_unsupported"
     | "permissions_to_not_a_person"
     | "permissions_to_unavailable";
@@ -255,7 +264,7 @@ export interface SeatRefusal {
   /** #5036: keys whose current stored value failed a compare-and-set expectation; names only, never values. */
   conflictingKeys?: string[];
   matches?: Array<{ rig_name: string; logical_id: string; current_occupant: string | null }>;
-  /** #3253: with a `process_limits_*` code, whether a retry may succeed, and the limit's problem. */
+  /** #3253: with a `process_limits_*` code, whether a retry may succeed, and the limit's problem. `host_hold` is always retryable. */
   retryable?: boolean;
   processLimits?: SeatProcessLimitsProblem;
 }
@@ -548,7 +557,7 @@ export class SeatLifecycleService {
     }
   }
 
-  setTerminalPolicy(input: { seatRef: string; preset: unknown; helpers?: unknown; exceptions?: unknown;
+  setTerminalPolicy(input: { seatRef: string; preset: unknown; helpers?: unknown; exceptions?: unknown; ownTeamOnly?: unknown;
     reason: string; actor: string; rigDefault?: boolean }) {
     const required = this.requireReason(input.reason);
     if (required) return required;
@@ -571,7 +580,7 @@ export class SeatLifecycleService {
       if (persisted) this.eventBus.notifySubscribers(persisted);
       return { ok: true as const, seat, config,
         effect: input.rigDefault ? "Saved for newly added seats in this rig only; existing seats are unchanged."
-          : "Saved for managed compaction and future saved model/effort changes. No input, relaunch, native permission or interruption-level change.",
+          : "Saved for managed compaction, future saved model/effort changes and this caller's team start/stop scope. No input, relaunch, native permission or interruption-level change.",
         account: store.account(seat.nodeId, resolved.entry.runtime ?? null) };
     } catch (error) {
       return { ok: false as const, code: "terminal_policy_unavailable" as const, message: (error as Error).message };
@@ -1382,7 +1391,7 @@ export class SeatLifecycleService {
     return probe.state === "present" ? { state: "yes" } : { state: "no", detail: "tmux session absent" };
   }
 
-  async setPermissions(input: SeatSettingTarget & { mode?: string; rules?: unknown; autoMode?: unknown; codexPermissions?: unknown; codexProfile?: string; reason: string; actor: string }): Promise<
+  async setPermissions(input: SeatSettingTarget & { mode?: string; rules?: unknown; autoMode?: unknown; denyInsteadOfPrompting?: unknown; deniedMcpServers?: unknown; codexPermissions?: unknown; codexProfile?: string; reason: string; actor: string }): Promise<
     | { ok: true; seat: SeatDescriptor; from: unknown; to: unknown; changed: boolean; effect: string; replaced?: unknown; observation?: unknown; advisories?: string[] }
     | SeatRefusal
   > {
@@ -1394,12 +1403,14 @@ export class SeatLifecycleService {
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
     const runtime = resolved.entry.runtime ?? "unknown";
-    const choices = [input.mode, input.rules, input.autoMode, input.codexPermissions, input.codexProfile].filter(value => value !== undefined).length;
-    if (choices !== 1) return { ok: false, code: "permission_selection_refused", message: "Choose exactly one of mode, rules, auto mode, codex permissions or codex profile." };
+    const choices = [input.mode, input.rules, input.autoMode, input.denyInsteadOfPrompting, input.deniedMcpServers, input.codexPermissions, input.codexProfile].filter(value => value !== undefined).length;
+    if (choices !== 1) return { ok: false, code: "permission_selection_refused", message: "Choose exactly one of mode, rules, auto mode, denyInsteadOfPrompting, denied MCP servers, codex permissions or codex profile." };
     if (input.autoMode !== undefined) return this.setClaudeAutoMode(seat, runtime, input.autoMode, input.actor.trim(), input.reason.trim());
+    if (input.deniedMcpServers !== undefined) return this.setClaudeDeniedMcpServers(seat, runtime, input.deniedMcpServers, input.actor.trim(), input.reason.trim());
     if (input.codexPermissions !== undefined) return this.setCodexPermissions(seat, runtime, input.codexPermissions, resolved.entry.cwd ?? undefined, input.actor.trim(), input.reason.trim());
     if (input.codexProfile !== undefined) return this.setCodexProfile(seat, runtime, input.codexProfile, resolved.entry.cwd ?? undefined,
       input.actor.trim(), input.reason.trim(), input.nodeId !== undefined);
+    if (input.denyInsteadOfPrompting !== undefined) return this.setClaudeDenyInsteadOfPrompting(seat, runtime, input.denyInsteadOfPrompting, input.actor.trim(), input.reason.trim());
     if (input.rules !== undefined) {
       if (runtime !== "claude-code") return { ok: false, code: "permission_selection_refused", message: "claude_permissions is only supported for claude-code seats." };
       try {
@@ -1470,6 +1481,31 @@ export class SeatLifecycleService {
     }
   }
 
+  private setClaudeDenyInsteadOfPrompting(seat: SeatDescriptor, runtime: string, value: unknown, actor: string, reason: string):
+    { ok: true; seat: SeatDescriptor; from: unknown; to: boolean | null; changed: boolean; effect: string } | SeatRefusal {
+    if (runtime !== "claude-code") return { ok: false, code: "permission_selection_refused", message: "denyInsteadOfPrompting is only supported for claude-code seats." };
+    if (value !== null && typeof value !== "boolean") return { ok: false, code: "permission_selection_refused", message: "denyInsteadOfPrompting: expected true, false or null (inherit)" };
+    try {
+      let persisted: PersistedEvent | null = null;
+      const result = this.db.transaction(() => {
+        const row = this.db.prepare("SELECT claude_deny_instead_of_prompting FROM nodes WHERE id=? AND runtime='claude-code'").get(seat.nodeId) as { claude_deny_instead_of_prompting: number | null } | undefined;
+        if (!row) throw new Error("Seat runtime changed; prompt handling was not changed.");
+        const raw = row.claude_deny_instead_of_prompting;
+        const from = raw === null ? null : raw === 0 ? false : raw === 1 ? true : { state: "invalid", stored: raw };
+        const changed = from !== value;
+        if (changed) {
+          this.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting=? WHERE id=?").run(value === null ? null : value ? 1 : 0, seat.nodeId);
+          persisted = this.eventBus.persistWithinTransaction({ type: "node.claude_prompt_handling_changed", rigId: seat.rigId,
+            nodeId: seat.nodeId, from, to: value, actor, reason, effect: "future_launches_only" });
+        }
+        return { ok: true as const, seat, from, to: value, changed,
+          effect: "Saved for the next separately authorized managed launch; the running process, mode, rules and history are unchanged. Requires Claude 2.1.319+. False or inherit cannot cancel true in user, managed or authored --settings sources." };
+      })();
+      if (persisted) this.eventBus.notifySubscribers(persisted);
+      return result;
+    } catch (error) { return { ok: false, code: "permission_selection_refused", message: (error as Error).message }; }
+  }
+
   /** Replaces the seat's Claude autoMode block, or clears it when `value` is null. */
   private setClaudeAutoMode(seat: SeatDescriptor, runtime: string, value: unknown, actor: string, reason: string):
     { ok: true; seat: SeatDescriptor; from: unknown; to: unknown; changed: boolean; effect: string; advisories: string[] } | SeatRefusal {
@@ -1492,6 +1528,34 @@ export class SeatLifecycleService {
         }
         return { ok: true as const, seat, from, to, changed, advisories: to === null ? [] : claudeAutoModeAdvisories(to),
           effect: `${to === null ? "Clearing this seat's block stops OpenRig passing one; your user and managed auto mode settings are unaffected and still apply." : "The block is added to the seat's launch settings beside your user and managed auto mode settings."} It applies at the next separately authorized managed launch or resume. The current process, permission mode and history are unchanged. Older readers may ignore it.` };
+      })();
+      if (persisted) this.eventBus.notifySubscribers(persisted);
+      return result;
+    } catch (error) { return { ok: false, code: "permission_selection_refused", message: (error as Error).message }; }
+  }
+
+  private setClaudeDeniedMcpServers(seat: SeatDescriptor, runtime: string, value: unknown, actor: string, reason: string):
+    { ok: true; seat: SeatDescriptor; from: unknown; to: unknown; changed: boolean; effect: string; advisories: string[] } | SeatRefusal {
+    if (runtime !== "claude-code") return { ok: false, code: "permission_selection_refused", message: "claude_denied_mcp_servers is only supported for claude-code seats." };
+    try {
+      const to = value === null ? null : validateClaudeDeniedMcpServers(value);
+      let persisted: PersistedEvent | null = null;
+      const result = this.db.transaction(() => {
+        const row = this.db.prepare("SELECT claude_denied_mcp_servers_json, claude_mcp FROM nodes WHERE id = ? AND runtime = 'claude-code'").get(seat.nodeId) as { claude_denied_mcp_servers_json: string | null; claude_mcp: string | null } | undefined;
+        if (!row) throw new Error("Seat runtime changed; denied MCP servers were not changed.");
+        let from: unknown = null;
+        try { from = readClaudeDeniedMcpServers(this.db, seat.nodeId) ?? null; }
+        catch { from = { state: "invalid", stored: row.claude_denied_mcp_servers_json }; }
+        const changed = JSON.stringify(from) !== JSON.stringify(to);
+        if (changed) {
+          this.db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json = ? WHERE id = ?").run(to === null ? null : JSON.stringify(to), seat.nodeId);
+          persisted = this.eventBus.persistWithinTransaction({ type: "node.claude_denied_mcp_servers_changed", rigId: seat.rigId,
+            nodeId: seat.nodeId, from, to, actor, reason, effect: "future_launches_only" });
+        }
+        // \`rig spec validate\`'s words for the same combination.
+        const advisories = to !== null && row.claude_mcp === "none" ? ["claude_mcp: none starts no MCP servers, so there is nothing to deny"] : [];
+        return { ok: true as const, seat, from, to, changed, advisories,
+          effect: "The saved list applies at the next managed launch or resume. The current process and permission mode are unchanged." };
       })();
       if (persisted) this.eventBus.notifySubscribers(persisted);
       return result;
@@ -1674,7 +1738,9 @@ export class SeatLifecycleService {
    *  started: the seat is refused as before (`no_session`, or `session_not_live` for a session already gone), because a
    *  pool's `drained` phase is its own hold and that record would hold the agent down after the pool brings it back. */
   async stopSeat(input: {
-    seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: () => SeatRefusal | null; retryable?: boolean;
+    seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: (phase?: StopEffectPhase) => SeatRefusal | null;
+    /** In-process only, with `expected`: the caller's awaited check before each effect (beside `recheck`). */
+    recheckBeforeEffect?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>; retryable?: boolean;
     recordBeforeFirstStart?: boolean; stopScopes?: boolean;
   }): Promise<StopSeatResult> {
     const required = this.requireReason(input.reason);
@@ -1768,7 +1834,8 @@ export class SeatLifecycleService {
 
   /** Hold the existing lifecycle lease from selection validation through terminal and DB effects. */
   private async stopSeatChecked(
-    input: { seatRef: string; reason: string; operator?: string | null; recheck?: () => SeatRefusal | null; retryable?: boolean;
+    input: { seatRef: string; reason: string; operator?: string | null; recheck?: (phase?: StopEffectPhase) => SeatRefusal | null;
+      recheckBeforeEffect?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>; retryable?: boolean;
       recordBeforeFirstStart?: boolean; stopScopes?: boolean }, expected: StopPrecondition,
   ): Promise<StopSeatResult> {
     const guard = this.tmuxAdapter.deliveryGuard;
@@ -1822,7 +1889,9 @@ export class SeatLifecycleService {
         if (passed) return passed;
         const recheck = input.recheck;
         return this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true,
-          { selection, guard, ...(recheck ? { prove: async () => recheck() } : {}), ...(input.retryable ? { retryable: true } : {}) }, input.stopScopes);
+          { selection, guard, ...(recheck || input.recheckBeforeEffect ? { prove: async (phase?: StopEffectPhase) => (await input.recheckBeforeEffect?.(phase)) ?? recheck?.(phase) ?? null } : {}),
+            ...(recheck ? { finalCheck: recheck } : {}), ...(input.recheckBeforeEffect ? { finalProof: input.recheckBeforeEffect } : {}),
+            ...(input.retryable ? { retryable: true } : {}) }, input.stopScopes);
       });
     } catch (error) {
       const code = (error as { code?: string }).code;
@@ -2045,6 +2114,9 @@ export class SeatLifecycleService {
     const claudePin = node.runtime === "claude-code" ? readNodeStartupSnapshot(this.db, node.id)?.guidanceFile : undefined;
     const result = await this.startupOrchestrator.startNode({
       rigId: seat.rigId, nodeId: node.id, sessionId: session.id,
+      // #3245: the continuation delivers to the launch's running Claude, so it keeps the setting that launch read (an event
+      // from before it was recorded has none; it's read here then).
+      claudeSideload: pending.claudeSideload ?? claudeSideloadEnabled(),
       binding: { ...currentBinding, model: node.model ?? undefined, effort: resolveSeatEffort(node).effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codexConfigProfile ?? undefined,
         ...(claudePin ? { guidanceFile: claudePin, claudeManagedBlockFile: nodePath.basename(claudePin) as ClaudeManagedBlockFile } : {}),
         // #875: the launch already carried this seat's guidance as developer instructions; keep that, and write no AGENTS.md.
@@ -2342,6 +2414,8 @@ export class SeatLifecycleService {
       }
     }
     if (preferenceHoldsLifecycle(this.tmuxAdapter.deliveryGuard?.preference(node.id))) blockers.push({ code: "typing_guard_enabled", message: "Typing protection blocks lifecycle operations for this seat." });
+    const held = prepared.nodeLauncher.hostHoldRefusal(rig.rig.name);
+    if (held) blockers.push({ code: held.code, message: held.message });
     const record = (error: SeatRefusal) => {
       if (error.code === "tmux_probe_failed") {
         complete = false;
@@ -2383,7 +2457,7 @@ export class SeatLifecycleService {
       blockers, warnings, siblings,
       // OPR.0.7.0.9: what this seat's launch passes of its own additions (null when none).
       launchAdditions: node.runtime === "claude-code"
-        ? seatLaunchAdditionsReport(seatSkillPaths({ rigId: seat.rigId, logicalId: node.logicalId, runtime: "claude-code" })) : null,
+        ? seatLaunchAdditionsReport(seatSkillPaths({ rigId: seat.rigId, logicalId: node.logicalId, storageKey: node.seatStorageKey, runtime: "claude-code" })) : null,
       startup: { fileChecks, projectionCount: startup.plan.entries.length,
         fileCount: startup.resolvedStartupFiles.filter(f => f.appliesOn.includes("fresh_start")).length,
         actionCount: startup.startupActions.filter(a => a.appliesOn.includes("fresh_start")).length },
@@ -2428,6 +2502,8 @@ export class SeatLifecycleService {
     const prepared = this.resolveFreshLaunch(resolved, input.seatRef);
     if ("code" in prepared) return prepared;
     const { seat, node, adapter, startup, canonicalSessionName, nodeLauncher, startupOrchestrator } = prepared;
+    try { nodeLauncher.finishPendingSeatRename(node.id); }
+    catch (error) { return { ok: false, code: "launch_failed", message: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
     const viewWarnings: string[] = [];
     const checkStartupFiles = () => {
       const checks = this.freshStartupFileChecks(startup, adapter);
@@ -2448,6 +2524,10 @@ export class SeatLifecycleService {
     // #3253: an explicit fresh launch that can't get the seat's limit says so before anything is probed, stopped,
     // cleaned or superseded, for a running seat and a stopped one alike (a stop or clean followed by a refused launch
     // would leave the seat with no process, or its history retired for nothing).
+    // The machine's own hold (host-hold.ts), before anything is probed, stopped, cleaned or superseded: a held machine
+    // keeps the seat it has rather than losing it to a replacement that can't start.
+    const held = nodeLauncher.hostHoldRefusal(prepared.rig.rig.name);
+    if (held) return { ...held, message: `Nothing was stopped or cleaned: ${held.message}` };
     const limits = await this.tmuxAdapter.seatProcessLimitsRecoveryPlan?.(resolved.nodeId);
     if (limits) {
       return { ok: false, code: `process_limits_${limits.kind}`,
@@ -2660,6 +2740,7 @@ export class SeatLifecycleService {
       sessionName: canonicalSessionName,
       cwd: node.cwd ?? undefined,
       occupantKind: "fresh",
+      hostHoldAsked: true,   // asked before the stop above: once the old session is gone, its replacement goes ahead
     });
     if (!launch.ok) {
       // #3253: a launch refused for the seat's limit (its check failed after the plan passed) keeps its code.
@@ -2704,6 +2785,7 @@ export class SeatLifecycleService {
       rigId: seat.rigId,
       nodeId: node.id,
       sessionId: launch.session.id,
+      claudeSideload: launch.claudeSideload,
       binding: {
         ...launch.binding,
         cwd: node.cwd ?? ".",
@@ -3036,16 +3118,27 @@ export class SeatLifecycleService {
       return { ok: false, code: "permission_selection_refused", message: `Permission selection: ${(error as Error).message}` };
     }
     const savedEffort = resolveSeatEffort(node);
+    const couldNotSee: string[] = [];
     return {
       seat, sessionId: session.id, sessionName: session.session_name,
       // The saved permission selection as the Claude mode its next ordinary launch would start in.
       saved: { model: node.model ?? null, effort: savedEffort.effective ?? null,
         posture: (() => {
           try {
-            const flag = claudePostureFlag(process.env, applied.launchPosture, applied.permissionMode, applied.claudeNativeDefault);
+            // An explicit mode wins without reading policy, as at launch; keep this restart's binding unchanged.
+            const posture = applied.permissionMode !== undefined ? undefined
+              : applied.launchPosture
+                ?? this.rigRepo.getNodePolicyProvenance(node.id)?.launchPosture
+                ?? this.rigRepo.getRigPolicyProvenance(seat.rigId)?.launchPosture
+                ?? "floor";
+            const flag = claudePostureFlag(process.env, posture, applied.permissionMode, applied.claudeNativeDefault);
             return flag === "--dangerously-skip-permissions" ? "bypassPermissions" : flag === "" ? CLAUDE_DEFAULT_MODE : flag.replace(/^--permission-mode /, "");
-          } catch { return applied.permissionMode ?? null; }
+          } catch {
+            couldNotSee.push("the saved permission selection for the next managed launch (it could not be resolved)");
+            return null;
+          }
         })() },
+      couldNotSee,
       binding: applied,
     };
   }
@@ -3139,7 +3232,11 @@ export class SeatLifecycleService {
     recordStopIntent: boolean,
     checked?: { selection: () => SeatRefusal | null; guard: NonNullable<TmuxAdapter["deliveryGuard"]>;
       /** Fresh evidence observed right before each effect, after the adapter's own reads; the selection follows it. */
-      prove?: () => Promise<SeatRefusal | null>;
+      prove?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>;
+      /** The caller's last check, synchronously at the adapter's final point before each standby signal. */
+      finalCheck?: (phase?: StopEffectPhase) => SeatRefusal | null;
+      /** The caller's awaited proof at that same point, just before finalCheck. */
+      finalProof?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>;
       /** A seat pool's own stop: a request with no effect goes back whatever the row's status, while it carries this attempt. */
       retryable?: boolean },
     stopScopes?: boolean,
@@ -3199,15 +3296,16 @@ export class SeatLifecycleService {
   private async stopManagedTmuxSeatSession(
     resolved: ResolvedSeat, session: LatestSessionRow, reason: string, operator: string | null | undefined, recordStopIntent: boolean,
     checked?: { selection: () => SeatRefusal | null; guard: NonNullable<TmuxAdapter["deliveryGuard"]>;
-      prove?: () => Promise<SeatRefusal | null>; retryable?: boolean },
+      prove?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>; finalCheck?: (phase?: StopEffectPhase) => SeatRefusal | null;
+      finalProof?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>; retryable?: boolean },
     beforeScopeEffect?: () => Promise<void>,
     onSessionStop?: (result: TmuxResult) => void,
     beforeStop?: () => SeatRefusal | null,
   ): Promise<StopSeatResult> {
     const seat = this.describe(resolved);
     const refuse = (refusal: SeatRefusal): never => { throw Object.assign(new Error(refusal.message), { code: refusal.code }); };
-    const beforeEffect = (checked || beforeScopeEffect || (beforeStop && this.tmuxAdapter.deliveryGuard)) ? (async () => {
-      const unproven = await checked?.prove?.();
+    const beforeEffect = (checked || beforeScopeEffect || (beforeStop && this.tmuxAdapter.deliveryGuard)) ? (async (phase?: StopEffectPhase) => {
+      const unproven = await checked?.prove?.(phase);
       if (unproven) refuse(unproven);
       const changed = checked?.selection();
       if (changed) refuse(changed);
@@ -3217,7 +3315,7 @@ export class SeatLifecycleService {
       if (unavailable) refuse(unavailable);
     }) : undefined;
     // Only the checked daemon reaper requests standby. Ordinary operator stops still close the pane.
-    const standby = checked && operator === "daemon:seat-reaper" && reason === "idle_reap";
+    const standby = checked && operator === "daemon:seat-reaper" && isStandbyStopReason(reason);
     const binding = standby ? this.sessionRegistry.getBindingForNode(resolved.nodeId) : null;
     const target = binding?.attachmentType === "tmux" && binding.tmuxSession === session.session_name && binding.tmuxPane
       ? { session: session.session_name, pane: binding.tmuxPane, nodeId: resolved.nodeId } : null;
@@ -3255,7 +3353,7 @@ export class SeatLifecycleService {
       return { ...unavailable, message: `${unavailable.message}${kept ? keptNote : ""}`, partialEffect: false, stopPhase: "none" };
     }
     const kill = target && standbyPane
-      ? await this.stopStandbyPane(target, standbyPane, beforeEffect)
+      ? await this.stopStandbyPane(target, standbyPane, beforeEffect, checked?.finalCheck, checked?.finalProof)
       : beforeEffect
       ? await this.tmuxAdapter.killSession(session.session_name, beforeEffect)
       : await this.tmuxAdapter.killSession(session.session_name);
@@ -3271,6 +3369,11 @@ export class SeatLifecycleService {
       && this.holdsKeepAliveSeatDown(resolved.nodeId, session);
     if (checked && !kill.ok && !goneBeforeKill) {
       const partialEffect = kill.stopPhase !== undefined && kill.stopPhase !== "none";
+      // Refused before any signal attempt, but its pane option couldn't be confirmed as put back: no stop, said as such.
+      if (kill.code === "pane_option_unrestored" && !partialEffect) {
+        const kept = !undoRequest();
+        return { ok: false, code: "pane_option_unrestored", message: `${kill.message}${kept ? keptNote : ""}`, partialEffect: false, stopPhase: "none" };
+      }
       if (kill.code === "selection_changed" || kill.code === "guard_target_changed" || kill.code === "guard_target_unknown") {
         const kept = !partialEffect && !undoRequest();
         return { ok: false, code: "selection_changed", message: `${kill.message}${kept ? keptNote : ""}`, partialEffect, stopPhase: kill.stopPhase };
@@ -3357,8 +3460,44 @@ export class SeatLifecycleService {
   }
 
   private async stopStandbyPane(target: { session: string; pane: string; nodeId: string }, identity: string,
-    beforeEffect?: () => Promise<void>): Promise<import("../adapters/tmux.js").TmuxResult> {
-    let began = false;
+    beforeEffect?: (phase?: StopEffectPhase) => Promise<void>, finalCheck?: (phase?: StopEffectPhase) => SeatRefusal | null,
+    finalProof?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>): Promise<import("../adapters/tmux.js").TmuxResult> {
+    // Whether a signal was attempted (the adapter's onAttempt, past its own last check): only that makes this stop's effect
+    // partial. Passing a check before it, a signal the adapter refused, or setting the pane's remain-on-exit isn't one.
+    let signalled = false;
+    // Whether this stop attempted to set the pane's remain-on-exit (marked before the call: one that fails may still
+    // have applied it). Only then is there anything of its own to put back.
+    let held = false;
+    // The pane's own remain-on-exit before this stop sets it. A stop that can't read it changes nothing: it couldn't put
+    // it back. (An adapter with no such read, a test's stand-in, has nothing to put back.)
+    const canRestore = typeof this.tmuxAdapter.getPaneLocalOption === "function";
+    const priorRemain = canRestore ? await this.tmuxAdapter.getPaneLocalOption(target.pane, "remain-on-exit") : null;
+    if (priorRemain === undefined) {
+      return { ok: false, code: "standby_unconfirmed", message: "The pane's remain-on-exit couldn't be read, so nothing was changed or signalled.", stopPhase: "none" };
+    }
+    // A stop refused before any signal attempt puts the pane's remain-on-exit back, only while the pane is still the one
+    // this stop read, and checks it's back. Null: the pane is as it was; otherwise why it isn't.
+    const undoBeforeSignal = async (): Promise<string | null> => {
+      // Only what this stop itself changed: an option changed by someone else before this stop set it is theirs.
+      if (signalled || !canRestore || !held) return null;
+      try {
+        const current = await this.tmuxAdapter.getPaneLocalOption(target.pane, "remain-on-exit");
+        if (current === priorRemain) return null;
+        if (current === undefined) return "it couldn't be read";
+        // Only while it still holds this stop's own value: one someone set since is theirs, and is kept.
+        if (current !== "on") return null;
+        if (await this.tmuxAdapter.standbyPaneIdentity(target, false) !== identity) return "the pane changed, so it was left as this stop set it";
+        const restored = await this.tmuxAdapter.restorePaneOption(target.pane, "remain-on-exit", priorRemain);
+        if (!restored.ok) return `putting it back failed: ${restored.message}`;
+        return await this.tmuxAdapter.getPaneLocalOption(target.pane, "remain-on-exit") === priorRemain ? null : "it couldn't be read back as restored";
+      } catch (error) {
+        return `putting it back failed: ${(error as Error).message}`;
+      }
+    };
+    // No signal was attempted, but the pane couldn't be confirmed as the stop found it: said as its own outcome (not a claim
+    // that the seat is running: its process may have ended on its own).
+    const unrestored = (message: string, why: string): import("../adapters/tmux.js").TmuxResult => ({ ok: false, code: "pane_option_unrestored",
+      message: `${message} This stop sent no signal, but the pane's remain-on-exit couldn't be confirmed as put back: ${why}.`, stopPhase: "none" });
     try {
       const processes = await this.tmuxAdapter.observeStandbyProcesses(target.pane);
       if (!processes) return { ok: false, code: "standby_unconfirmed", message: "The pane's foreground runner could not be observed." };
@@ -3367,23 +3506,39 @@ export class SeatLifecycleService {
       const accepted = [processes];
       const result = await terminatePaneInPlace(this.tmuxAdapter, target.pane,
         { pollMs: 100, timeoutMs: 3_000, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), ...this.inPlaceRestartTiming },
-        "Standby process", target.nodeId, undefined, { witness: { target, identity, processes, observations: accepted },
+        "Standby process", target.nodeId, undefined, { witness: { target, identity, processes, observations: accepted,
+          // The caller's last check at the adapter's final point before each signal, after its awaited reads.
+          ...(finalCheck ? { finalCheck: () => {
+            const refusal = finalCheck(signalled ? "signalled" : "before_signal");
+            if (refusal) throw Object.assign(new Error(refusal.message), { code: refusal.code });
+          } } : {}),
+          // The caller's awaited proof (the seat's input box read again) at that same point, after the adapter's own reads.
+          ...(finalProof ? { finalProof: async () => {
+            const refusal = await finalProof(signalled ? "signalled" : "before_signal");
+            if (refusal) throw Object.assign(new Error(refusal.message), { code: refusal.code });
+          } } : {}) },
           processesGone: async () => {
             for (const observed of accepted) if (!await this.tmuxAdapter.standbyProcessesGone(observed)) return false;
             return true;
-          }, beforeEffect: async () => {
+          }, onSignal: () => { signalled = true; }, onHold: () => { held = true; }, beforeEffect: async () => {
           if (await this.tmuxAdapter.standbyPaneIdentity(target, false) !== identity) {
             throw Object.assign(new Error("The standby pane changed before stop."), { code: "selection_changed" });
           }
-          await beforeEffect?.();
-          began = true;
+          // The caller's own check is told whether this stop has already signalled the pane: after TERM, KILL finishes an
+          // effect already under way (the pane's identity is still checked above).
+          await beforeEffect?.(signalled ? "signalled" : "before_signal");
         } });
       if (result.ok && await this.tmuxAdapter.standbyPaneIdentity(target, true) === identity) return { ok: true };
-      return { ok: false, code: "standby_unconfirmed", message: result.ok ? "The stopped pane could not be verified." : result.message, stopPhase: "kill_attempted" };
+      const why = result.ok ? null : await undoBeforeSignal();
+      if (!result.ok && why) return unrestored(result.message, why);
+      return { ok: false, code: "standby_unconfirmed", message: result.ok ? "The stopped pane could not be verified." : result.message,
+        stopPhase: signalled ? "kill_attempted" : "none" };
     } catch (error) {
       if (!(error instanceof Error)) throw error;
+      const why = await undoBeforeSignal();
+      if (why) return unrestored(error.message, why);
       return { ok: false, code: "code" in error && typeof error.code === "string" ? error.code : "standby_unconfirmed",
-        message: error.message, stopPhase: began ? "kill_attempted" : "none" };
+        message: error.message, stopPhase: signalled ? "kill_attempted" : "none" };
     }
   }
 

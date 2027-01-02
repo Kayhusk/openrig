@@ -76,6 +76,7 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
         ...(status.siblingHint
           ? { siblingHint: { resolvedHome: status.siblingHint.resolvedHome, siblingHome: status.siblingHint.siblingHome } }
           : {}),
+        ...(status.otherHome ? { otherHome: status.otherHome } : {}),
         ...(life ? { lifecycle: life } : {}),
         // #4181: a daemon may be running that this read couldn't confirm, so its bearer checks are unknown, not absent.
         ...(unverified ? { bearerChecks: statusBearerChecks(status) } : {}),
@@ -99,6 +100,7 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
 
     if (status.state === "unverified") {
       console.log(statusGuardMessage(status).fact);
+      if (status.otherHome) console.log(`  ${statusGuardMessage(status).action}`);
       if (status.siblingHint) {
         console.log(`  note: OPENRIG_HOME may be wrong — resolved ${status.siblingHint.resolvedHome}, live sibling ${status.siblingHint.siblingHome}`);
       }
@@ -148,7 +150,8 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
     // A kernel that failed to boot, or hasn't reached ready in time, keeps the daemon's reason: the state alone doesn't say why.
     const kernelFailure = kernelRes?.status === 200 && (kernelStartupFailed(kernelRes.data?.kernel_state) || kernelRes.data?.kernel_state === "degraded")
       ? { detail: typeof kernelRes.data?.detail === "string" && kernelRes.data.detail ? kernelRes.data.detail : null } : null;
-    // This home chose a tmux server of its own at its first kernel boot, beside another home's seats: why, and how to undo it.
+    // What the daemon says about this home's tmux server: one it chose itself at its first kernel boot or kept while its seats
+    // run there, and seats that aren't on it. Why, and what to do.
     const tmuxServerNote = kernelRes?.status === 200 && typeof kernelRes.data?.tmux_server_note === "string" && kernelRes.data.tmux_server_note
       ? kernelRes.data.tmux_server_note : null;
 

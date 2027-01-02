@@ -1,10 +1,11 @@
+import { hostname as osHostname } from "node:os";
 import { resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
-import { NetworkBindingError, NetworkBindingStore, seatGone } from "../domain/network/network-bindings.js";
+import { NetworkBindingError, NetworkBindingStore, seatGone, type NetworkBinding } from "../domain/network/network-bindings.js";
 import { carryHeldBinding, networkClosedElsewhere, retiredSeatNote } from "../domain/network/network-connector.js";
 import { directAddressProblem, goneSeatWords, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
-import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
+import { listNetworkPeers, listNetworkReports, noteEndedBindingRequests, originateNetworkRequest, answeredElsewhereNetworkRequest } from "../domain/network/network-requests.js";
 import { closeEndedNetworkInstructions, networkInstructionsState } from "../domain/network/network-instructions.js";
 import { connectMcpHub, hubFirstContact, type HubConnect } from "../domain/network/hub-client.js";
 import type { AllowlistRoot } from "../domain/files/path-safety.js";
@@ -20,6 +21,13 @@ import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 /** A local seat's connections to a remote hub (`rig network`). Reads list every binding with its state and last contact,
  *  and the account enrollments; tokens and keys are accepted and never returned. Writes are gated like the hosts routes:
  *  enforced when an operator bearer is configured, passed through on a loopback or tailnet-trusted daemon. */
+/** A binding's enrollment, with its network only when that network is the binding's own: an enrollment replaced onto another
+ *  network still holds the old bindings, which keep naming their own network (by id) rather than the replacement's. */
+function ownNetworkOf(enrolled: { networkOf(b: NetworkBinding): ReturnType<NetworkInstallationStore["networkOf"]> }, binding: NetworkBinding) {
+  const of = enrolled.networkOf(binding);
+  return of && of.network && binding.networkId && of.network.id !== binding.networkId ? { ...of, network: null } : of;
+}
+
 export function networkRoutes(opts?: { bearerToken?: string | null; home?: string; accountFetch?: AccountFetch; selfHostId?: () => string | null; accountTimeoutMs?: number;
   hubConnect?: HubConnect; hubProbeTimeoutMs?: number; hostname?: () => string; osDisplayName?: () => Promise<string | null> }): Hono {
   const router = new Hono();
@@ -76,7 +84,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     // An active binding whose seat was removed or archived here (a rename's rig down and up): `retired` says what to do.
     // Where each binding's standing instructions stand (network-instructions.ts): given isn't read.
     const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b),
-      network: enrolled.networkOf(b), held: held(b), retired: retiredSeatNote(db(c), b), instructions: networkInstructionsState(db(c), b) }));
+      network: ownNetworkOf(enrolled, b), held: held(b), retired: retiredSeatNote(db(c), b), instructions: networkInstructionsState(db(c), b) }));
     return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null, inventory: inventory?.status() ?? null });
   });
 
@@ -98,7 +106,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
         // Its next pass takes its work now, not at the next poll.
         (c.get("networkConnector" as never) as { resultReady?(ids: string[]): void } | undefined)?.resultReady?.([carried.binding.id]);
         const { binding, ...carry } = carried;
-        return c.json({ ...binding, network: enrolled.networkOf(binding), carried: carry });
+        return c.json({ ...binding, network: ownNetworkOf(enrolled, binding), carried: carry });
       }
       if (body.hubUrl === undefined && body.token === undefined) {
         // A seat joins an account's network as its own name, so there's no other name to give.
@@ -108,7 +116,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
         // With the enrollment it went through, as status shows it, so a choice made without a selector is visible.
         const enrolled = installations(c);
         const binding = await enrolled.connect(store(c), { session: body.session, network: body.network });
-        return c.json({ ...binding, network: enrolled.networkOf(binding) }, 201);
+        return c.json({ ...binding, network: ownNetworkOf(enrolled, binding) }, 201);
       }
       // A seat confirmed removed or in an archived rig is refused as it is through the account; a stopped or unknown one connects.
       // Then the address the hub assigned is checked as the account's answer is: the seat's own name at this machine's id.
@@ -214,7 +222,8 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     try {
       const enrolled = installations(c);
       const ended = await enrolled.removeAtAccount(bindings, bindings.get(target.id)!);
-      return cleanup ? refused(c, cleanup) : c.json({ ...ended, accountRemoval: enrolled.removalOf(ended) });
+      // Its network as status and connect name it, so the CLI's first line reads the network's name, never its raw id.
+      return cleanup ? refused(c, cleanup) : c.json({ ...ended, network: ownNetworkOf(enrolled, ended), accountRemoval: enrolled.removalOf(ended) });
     } catch (error) { return refused(c, cleanup ?? error); }
   });
 
@@ -232,10 +241,22 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       // A request's file is read only inside the daemon's shared roots (files.allowlist), as an answer's is.
       filesAllowlist: () => (c.get("filesAllowlist" as never) as AllowlistRoot[] | undefined) ?? [] };
   };
+  // A read's answers can carry direct messages the hub then counts as shown: with the queue at hand they're delivered at once.
+  const carriedDeps = (c: Context) => {
+    const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+    return queueRepo ? { db: db(c), queueRepo } : {};
+  };
   router.get("/bindings/:id/peers", async (c) => {
     try {
       const target = bound(c);
-      return c.json(await listNetworkPeers({ home, connect: opts?.hubConnect }, target));
+      return c.json(await listNetworkPeers({ home, connect: opts?.hubConnect, ...carriedDeps(c) }, target));
+    } catch (error) { return refused(c, error); }
+  });
+  // Who has filed a report on the network, in one hub read (Studio's first-pass line pairs it with its own roster's chats). Read-only.
+  router.get("/bindings/:id/reports", async (c) => {
+    try {
+      const target = bound(c);
+      return c.json(await listNetworkReports({ home, connect: opts?.hubConnect, ...carriedDeps(c) }, target));
     } catch (error) { return refused(c, error); }
   });
   router.post("/bindings/:id/requests", async (c) => {
@@ -256,8 +277,9 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
         // A request to this seat's own person, with its questions and the tags it carries to the hub (a Studio's Approve).
         // askPerson and questions always reach the request, so a bad value or questions without askPerson are refused there, never
         // dropped. Tags go to the hub only with askPerson: on any other request, body.tags are the caller's conversation tags (above).
-        // mirrorOf (a local ask copied to the network) isn't read here yet: a request that names one goes as a plain askPerson.
+        // mirrorOf: a local card copied to the network (network-mirror.ts); its words come from the card, and its answer is recorded there.
         ...(body.askPerson !== undefined ? { askPerson: body.askPerson } : {}),
+        ...(body.mirrorOf !== undefined ? { mirrorOf: body.mirrorOf } : {}),
         ...(body.humanQuestions !== undefined ? { humanQuestions: body.humanQuestions } : {}),
         ...(body.askPerson === true ? { tags: body.tags } : {}),
         // A scoped caller's file comes only from the roots its grant names, as its close's evidence does.
@@ -270,6 +292,18 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const local = deps.queueRepo.getById(result.localQitemId);
       return c.json({ ...result, sourceSession: local?.sourceSession ?? null,
         returnRoute: local?.returnRoute ?? null, returnRouteBasis: local?.returnRouteBasis ?? null }, 201);
+    } catch (error) { return refused(c, error); }
+  });
+
+  // A mirrored card answered or withdrawn here: its network copy closes from the card's own record. The body is empty; nothing
+  // the caller sends is read (no words or answerer from outside the card).
+  // The operator's bearer on the route itself: router.use("/bindings/:id/requests") matches only that path, never this one under it
+  // (CodeRabbit on #5601: a caller without Authorization reached it and could close a mirrored card's network copy).
+  router.post("/bindings/:id/requests/:requestId/answered-elsewhere", requireAuth, async (c) => {
+    try {
+      const target = bound(c);
+      const machineName = (() => { try { return opts?.hostname?.() ?? osHostname(); } catch { return ""; } })();
+      return c.json(await answeredElsewhereNetworkRequest(requestDeps(c), target, c.req.param("requestId"), { machineName }));
     } catch (error) { return refused(c, error); }
   });
 

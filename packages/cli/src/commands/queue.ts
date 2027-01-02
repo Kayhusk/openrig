@@ -24,6 +24,7 @@ import { readStdinText, resolveProseInput, type ProseFlags } from "../prose-inpu
 import { queueExportCommand } from "./queue-export.js";
 import { queueImportCommand, queueStagingCommand } from "./queue-import.js";
 import { queueTransferCommand } from "./queue-transfer.js";
+import { printCommandError } from "../cli-error.js";
 
 /**
  * `rig queue` — coordination primitive L3/inbox/outbox commands (PL-004 Phase A).
@@ -425,6 +426,8 @@ async function withClient<T>(
   attemptWhenProbeUnconfirmed = false,
   // D14 — names the cross-host target in transport-failure output.
   hostContext?: string,
+  // A command that only reads has no write outcome to warn about.
+  readOnly = false,
 ): Promise<T | undefined> {
   const status = await getDaemonStatus(deps.lifecycleDeps);
   // RULING 1ae863d2 — status is 3-state: hard-block ONLY on positive evidence
@@ -443,7 +446,8 @@ async function withClient<T>(
   if (status.state === "unverified" && status.siblingHint) {
     console.error(`note: OPENRIG_HOME may be wrong — resolved ${status.siblingHint.resolvedHome}, live sibling ${status.siblingHint.siblingHome}`);
   }
-  const baseUrl = status.state === "running" && status.port !== undefined
+  // Another home's daemon at this home's address is used too, through getDaemonUrl, which says whose it is.
+  const baseUrl = (status.state === "running" || status.otherHome) && status.port !== undefined
     ? getDaemonUrl(status)
     : new DaemonClient().baseUrl;
   const client = deps.clientFactory(baseUrl);
@@ -460,10 +464,21 @@ async function withClient<T>(
       const where = hostContext ? ` (routing to host '${hostContext}')` : "";
       const what = err instanceof DaemonTimeoutError ? "queue request got no answer in time" : "queue transport failure";
       console.error(`${what}${where}: ${err.message}`);
-      console.error("The write outcome is INDETERMINATE if the request may have reached a daemon — reconcile by ID before any retry.");
+      if (readOnly) (err as { readOnly?: boolean }).readOnly = true; // the shared render says nothing changed
+      if (!readOnly) console.error("The write outcome is INDETERMINATE if the request may have reached a daemon — reconcile by ID before any retry.");
     }
     throw err;
   }
+}
+
+/** `withClient` for a command that only reads: a failure says nothing was changed and gives no write-outcome warning. */
+function withReadClient<T>(
+  deps: QueueDeps,
+  fn: (client: DaemonClient) => Promise<T>,
+  attemptWhenProbeUnconfirmed = false,
+  hostContext?: string,
+): Promise<T | undefined> {
+  return withClient(deps, fn, attemptWhenProbeUnconfirmed, hostContext, true);
 }
 
 /** GET /api/queue/list's page marker (#3572): the limit the daemon applied, and whether more rows matched than it
@@ -1601,8 +1616,7 @@ function resolveCurrentSession(explicit: string | undefined, optionName: string)
   const session = explicit ?? resolveSenderSession();
   if (session) return session;
 
-  console.error(`--${optionName} is required when OPENRIG_SESSION_NAME is not set and reconciled tmux pane metadata does not resolve a session`);
-  process.exitCode = 1;
+  printCommandError(`--${optionName} is required when OPENRIG_SESSION_NAME is not set and reconciled tmux pane metadata does not resolve a session`, "session_required");
   return undefined;
 }
 
@@ -1832,7 +1846,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
       if ("error" in target) return { status: 400, data: target };
       const options = { ...target.options, headers: target.remote ? target.options.headers : operatorAuthHeaders() };
       return body === undefined ? target.client.get(path, options) : target.client.post(path, body, options);
-    }, remoteHostOf(host) !== undefined, host);
+    }, remoteHostOf(host) !== undefined, host, body === undefined);
   }));
 
   cmd
@@ -1859,7 +1873,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--alert", "For an ask to a person that's urgent: something only they can do, or an approval whose wait costs now. It stands out in Slack (an interrupt with a mention). Without it the ask still posts to Slack for a person on the default Slack subscription (every-ask), and waits on Steering and the TUI for one on urgent-only")
     .option("--human-detail-file <path>", "One explicitly authored supplemental thread reply; keep the complete action/options in --body-file")
     .option("--reply-to <qitemId>", "Post this update into an earlier qitem's Slack thread (requires --human-intent update; posts as a new top-level message instead if that thread can't be used, e.g. it is missing or still has an open human decision; --verify reports why)")
-    .option("--human-questions-file <path>", "#193: JSON array of 1-4 questions for a decision, each {id, question, options: [{id, label, recommended?}]} with 2-4 options; Slack shows them as buttons")
+    .option("--human-questions-file <path>", "#193: JSON array of 1-4 questions for a decision, each {id, question, options: [{id, label, recommended?, then?}]} with 2-4 options (then: one line on what happens next if picked); Slack shows them as buttons")
     .option("--evidence-ref <path>", "OPR.0.4.4.19 FR-5: pointer to the durable artifact a human judges (e.g. a PROOF.md path). Required by the daemon when the item is human-routed; optional otherwise.")
     .option("--host <id>", QUEUE_HOST_OPTION_HELP)
     .option("--return-route <route>", "For work a person answers from their own conversation: auto (OpenRig issues this conversation an address and prints it; use it from then on), self (this session's own address, for a session that joined), or an address you were given. The work carries it through handoffs, and a seat's prompt that isn't a choice dialog, and stuck steps, are sent to that address as tasks, ahead of the person's Slack connection, for this work only. Choice prompts and a route on another host keep their usual path; the conversation sees a task on its next turn. For a goal's delegated work, copy that goal's recorded returnRoute with --return-route <address>, even after blocking the goal. Without it, ordinary seats inherit only when all in-progress tasks carry the same usable route; pending/blocked work alone, an unrouted active task or an own-address active route supplies none. Conversation callers keep their existing route behavior. This does not establish that a new task belongs to active work. Naming your own address sends them to you instead. Don't do that to get a result back: ask the receiver to hand it back to you (rig queue handoff <its id> --to <you>)")
@@ -1950,7 +1964,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         } catch (err) {
           emitBodyResolveError(Object.assign(new Error(`--human-questions-file ${opts.humanQuestionsFile} is not valid JSON: ${(err as Error).message}`), {
             consequence: "The queue command did not run; the daemon was not contacted.",
-            action: "Pass a JSON array of questions, each {id, question, options: [{id, label, recommended?}]}.",
+            action: "Pass a JSON array of questions, each {id, question, options: [{id, label, recommended?, then?}]}.",
           }), opts.json ?? false);
           return;
         }
@@ -2319,6 +2333,11 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             if (typeof res.data.returnRouteNotCarried === "string" && res.data.returnRouteNotCarried.length > 0) console.error(`Note: ${res.data.returnRouteNotCarried}`);
             // So is a priority, tier, tags or lineage given with it.
             if (typeof res.data.optionsNotCarried === "string" && res.data.optionsNotCarried.length > 0) console.error(`Note: ${res.data.optionsNotCarried}`);
+            // And a possible second delivery: the daemon pushed this id to one of its hosts earlier, and may have delivered it there.
+            const advisories = Array.isArray(res.data.advisories) ? res.data.advisories as Array<{ code?: unknown; message?: unknown }> : [];
+            for (const advisory of advisories) {
+              if (advisory.code === "possible_duplicate" && typeof advisory.message === "string") console.error(`Note: ${advisory.message}`);
+            }
           }
           if (opts.verify && !refused) console.error("Note: --verify has no delivery to wait for here: this work went to the network.");
           if (refused) process.exitCode = 1;
@@ -2604,19 +2623,50 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
 
   cmd
     .command("tag <qitemId>")
-    .description("Add tags to a qitem in any state, changing nothing else: its existing tags stay, a tag it already has adds nothing, and a closed row stays closed. The tags added are recorded on the row's history with who added them. Tags are never removed or rewritten.")
-    .requiredOption("--add <tag>", "A tag to add, exact and case-sensitive; repeat for several (commas are literal)", (value: string, previous: string[] = []) => [...previous, value], [] as string[])
+    .description("Add tags to a qitem in any state, and correct where it's filed, changing nothing else: its other tags stay, a tag it already has adds nothing, and a closed row stays closed. --remove takes away a project:, mission: or slice: tag in the same write as --add (no other tag can be removed), so a misfiled row moves on that same row. If a tag you remove is already gone, its filing changed since you read it: nothing is written, and you're told its tags now. A correction (with --remove) that also passes --expect-filing (the filingTransitionId from your read) is refused the same way after any filing change since that read, one back to the same tags included; an addition alone isn't checked. The change is recorded on the row's history with who made it.")
+    .option("--add <tag>", "A tag to add, exact and case-sensitive; repeat for several (commas are literal)", (value: string, previous: string[] = []) => [...previous, value], [] as string[])
+    .option("--remove <tag>", "A project:, mission: or slice: tag to take away in the same write; repeat for several", (value: string, previous: string[] = []) => [...previous, value], [] as string[])
+    .option("--expect-filing <id>", "With --remove: the filingTransitionId from the rig queue show you decided on (none for a row with no correction yet). Then any change to the row's filing since that read, even one back to the same tags, means nothing is written; without it, only a removed tag that's already gone is caught. An addition alone isn't checked")
     .option("--json", "JSON output for agents")
-    .action(async (qitemId: string, opts: { add: string[]; json?: boolean }) => {
+    .action(async (qitemId: string, opts: { add: string[]; remove: string[]; expectFiling?: string; json?: boolean }) => {
       // The actor is the seat itself (X-OpenRig-Session, stamped by DaemonClient), as for update.
       if (!requireSeatSession("actor")) return;
+      if (opts.add.length + opts.remove.length === 0) {
+        console.error("Give --add <tag>, --remove <tag>, or both.");
+        process.exitCode = 1;
+        return;
+      }
+      const expectFiling = opts.expectFiling === undefined ? undefined : opts.expectFiling === "none" ? null
+        : /^[1-9]\d*$/.test(opts.expectFiling) && Number.isSafeInteger(Number(opts.expectFiling)) ? Number(opts.expectFiling) : NaN;
+      if (Number.isNaN(expectFiling)) {
+        console.error("--expect-filing takes the filingTransitionId you read (a positive whole number), or none.");
+        process.exitCode = 1;
+        return;
+      }
       const deps = getDeps();
       await withClient(deps, async (client) => {
-        const res = await client.post<{ added?: unknown }>(`/api/queue/${encodeURIComponent(qitemId)}/tags`, { add: opts.add });
+        const res = await client.post<{ added?: unknown; removed?: unknown; changed?: unknown }>(`/api/queue/${encodeURIComponent(qitemId)}/tags`,
+          { add: opts.add, ...(opts.remove.length ? { remove: opts.remove } : {}), ...(expectFiling !== undefined ? { expectFilingTransitionId: expectFiling } : {}) });
         const added = res.status < 400 && Array.isArray(res.data?.added) ? res.data.added as string[] : undefined;
         if (!added) return printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status);
-        if (opts.json) console.log(JSON.stringify(res.data));
-        else console.log(added.length > 0
+        // A daemon from before --remove adds the tags and answers without `removed`: the removal didn't happen, so say so, never "Changed".
+        if (opts.remove.length && !Array.isArray(res.data?.removed)) {
+          const notRemoved = `Not removed from ${qitemId}: ${[...new Set(opts.remove)].join(", ")}. This daemon doesn't take --remove (it's older than this CLI), so nothing was removed.`;
+          if (opts.json) console.log(JSON.stringify(res.data));
+          else console.log(added.length > 0 ? `Added to ${qitemId}: ${added.join(", ")}` : `Nothing added: ${qitemId} already has ${[...new Set(opts.add)].join(", ")}`);
+          console.error(notRemoved);
+          process.exitCode = 1;
+          return;
+        }
+        if (opts.json) { console.log(JSON.stringify(res.data)); return; }
+        if (opts.remove.length) {
+          const removed = Array.isArray(res.data?.removed) ? res.data.removed as string[] : [];
+          console.log(res.data?.changed === false
+            ? `Already so: ${qitemId} has ${opts.add.length ? [...new Set(opts.add)].join(", ") : "none of the removed tags"}${opts.add.length ? ` and none of ${[...new Set(opts.remove)].join(", ")}` : ""}`
+            : `Changed ${qitemId}: removed ${removed.join(", ") || "nothing"}; added ${added.join(", ") || "nothing"}`);
+          return;
+        }
+        console.log(added.length > 0
           ? `Added to ${qitemId}: ${added.join(", ")}`
           : `Nothing added: ${qitemId} already has ${[...new Set(opts.add)].join(", ")}`);
       });
@@ -2815,7 +2865,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .option("--note-file <path>", NOTE_FILE_HELP)
     .option("--priority <priority>", "Override priority for the new qitem: routine | urgent | critical", queuePriorityArg)
     .option("--tier <tier>", "Override tier for the new qitem")
-    .option("--tags <tags>", "Comma-separated tags for the new qitem")
+    .option("--tags <tags>", "Comma-separated tags for the new qitem. Replaces the source row's other tags; its project:, mission: and slice: tags stay unless these name a level, which replaces that level and the ones under it (a row in two missions keeps both and adds a named mission; a named project replaces both)")
     .option("--gate <role>", "OPR.0.4.3.16: mark the new qitem as gate work; translated to a gate:<role> tag (e.g. guard | spec-review). The idle-gate watchdog reads this predicate. Composes with --tags.")
     .option("--target-repo <name>", "PL-007: typed repo scope for the new qitem")
     .option("--summary <text>", "OPR.0.4.1.18: short human-readable 1-2 sentence subject of the new qitem — what it is and why this seat — shown on every surface that lists it (RECENT, the story, the needs-you view); --body stays source of truth. Not inherited from the source row. Warned-if-missing.")
@@ -2932,7 +2982,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .option("--resolution <text>", "The outcome stored on the closed source row and shown by rig queue show (requires source daemon support)")
     .option("--priority <priority>", "Override priority for the new qitem: routine | urgent | critical", queuePriorityArg)
     .option("--tier <tier>", "Override tier for the new qitem")
-    .option("--tags <tags>", "Comma-separated tags for the new qitem")
+    .option("--tags <tags>", "Comma-separated tags for the new qitem. Replaces the source row's other tags; its project:, mission: and slice: tags stay unless these name a level, which replaces that level and the ones under it (a row in two missions keeps both and adds a named mission; a named project replaces both)")
     .option("--gate <role>", "OPR.0.4.3.16: mark the new qitem as gate work; translated to a gate:<role> tag (e.g. guard | spec-review). The idle-gate watchdog reads this predicate. Composes with --tags.")
     .option("--target-repo <name>", "PL-007: typed repo scope for the new qitem")
     .option("--summary <text>", "OPR.0.4.1.18: short human-readable 1-2 sentence subject of the new qitem — what it is and why this seat — shown on every surface that lists it (RECENT, the story, the needs-you view); --body stays source of truth. Not inherited from the source row. Warned-if-missing.")
@@ -3055,7 +3105,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       if (opts.workCandidates) params.set("candidates", "1");
       if (opts.heldWork) params.set("held", "1");
       if (opts.workflowPackets) params.set("workflow", "1");
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/whoami?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);
         if (!opts.json && res.status < 400) printCurrentWorkChoice(res.data);
@@ -3119,7 +3169,7 @@ Examples:
         + (claimed.length ? ` --claimed ${claimed.map((id) => queueCommandWord(id)).join(" ")}` : "")
         + (since !== null ? ` --since ${since}` : "");
       type ClosedTask = { qitemId: string; state: string; closedBy: string | null; closedAt: string | null };
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         // A read that fails says nothing about a task: the wait ends with the error, never as a close.
         const failed = (res: { status: number; data: unknown }): undefined => {
           printResult(opts.json ?? false, res.data, res.status);
@@ -3236,7 +3286,7 @@ Examples:
     .option("--host <id>", QUEUE_HOST_ROW_OPTION_HELP)
     .action(async (qitemId: string, opts: { full?: boolean; json?: boolean; host?: string }) => {
       const deps = getDeps();
-      await withClient(deps, async (local) => {
+      await withReadClient(deps, async (local) => {
         const target = await queueHostTarget(deps, local, opts.host, false);
         if ("error" in target) return emitHostResolutionError(target, opts.json ?? false);
         const client = target.client;
@@ -3284,7 +3334,7 @@ Examples:
     .option("--json", "JSON output for agents")
     .action(async (qitemId: string, opts: { root?: string; json?: boolean }) => {
       const deps = getDeps();
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         const json = opts.json ?? false;
         const item = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}`);
         if (item.status >= 400) { await printQueueItemResult(client, qitemId, json, item.data, item.status); return; }
@@ -3326,7 +3376,7 @@ Examples:
     .option("--host <id>", QUEUE_HOST_ROW_OPTION_HELP)
     .action(async (qitemId: string, opts: { json?: boolean; full?: boolean; host?: string }) => {
       const deps = getDeps();
-      await withClient(deps, async (local) => {
+      await withReadClient(deps, async (local) => {
         const target = await queueHostTarget(deps, local, opts.host, false);
         if ("error" in target) return emitHostResolutionError(target, opts.json ?? false);
         const client = target.client;
@@ -3513,7 +3563,7 @@ Examples:
       // Without --host, the scope is settled before the daemon is contacted, as before.
       if (!remote && !seatScope(false)) return;
       warnIfUnknownStates(opts.state);
-      await withClient(deps, async (local) => {
+      await withReadClient(deps, async (local) => {
         const target = await queueHostTarget(deps, local, opts.host, false);
         if ("error" in target) return emitHostResolutionError(target, useJson);
         const params = seatScope(target.remote !== undefined);
@@ -3587,7 +3637,7 @@ Examples:
       }
       if (!opts.full) params.set("compact", "1"); // body-free by default
       if (opts.limit) params.set("limit", String(opts.limit));
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/overdue?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -3614,7 +3664,7 @@ Examples:
       }
       if (!opts.full) params.set("compact", "1");
       if (opts.limit) params.set("limit", String(opts.limit));
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/undelivered?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -3705,7 +3755,7 @@ Examples:
       if (opts.state) params.set("state", opts.state);
       if (opts.limit) params.set("limit", String(opts.limit));
       if (opts.after) params.set("after", opts.after);
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         if (await pullSenderNotLocal(client, opts.json ?? false)) return;
         const res = await client.get<Record<string, unknown>>(`/api/queue/pull/staged?${params.toString()}`);
         const data = (res.data ?? {}) as { error?: unknown; items?: unknown; nextAfter?: unknown };
@@ -3961,7 +4011,7 @@ Examples:
     .action(async (destinationSession: string, opts: { json?: boolean }) => {
       const deps = getDeps();
       const params = new URLSearchParams({ destinationSession });
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/inbox/pending?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -4037,7 +4087,7 @@ Examples:
       }
       const deps = getDeps();
       const params = new URLSearchParams({ ...(senderSession ? { senderSession } : { rig: opts.rig! }), limit: opts.limit });
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/outbox/list?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);
       });

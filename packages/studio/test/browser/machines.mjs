@@ -49,7 +49,9 @@ const ctx = {
     if (path === "/api/places/needs/items") return { items: [] };
     if (path === "/api/signin/tailscale") return clone(H.ts);
     // An older OpenRig over there: its sessions aren't served, so the Conversation tab draws the gap line and the command (machines.mjs).
-    if (/^\/api\/studio\/machines\/[^/]+\/agents\/[^/]+\/sessions$/.test(path)) return { ok: true, supported: false };
+    if (/^\/api\/studio\/machines\/[^/]+\/agents\/[^/]+\/sessions$/.test(path)) return H.sessionsSlow ? { ok: false, why: "That machine is too slow to answer just now. Trying again…", error: "read_too_slow" }
+      : H.sessionsOut ? { ok: false, status: 0, why: "This machine isn't answering." }
+      : H.sessionsFailed ? { ok: false, supported: true, why: "This agent's earlier sessions couldn't be read." } : { ok: true, supported: false };
     const m = /^\/api\/places\/machines\/([^/]+)\/agents$/.exec(path);
     if (m) {
       const id = decodeURIComponent(m[1]);
@@ -190,6 +192,22 @@ window.harness.run = async () => {
     `${JSON.stringify(find?.value)} ${found.map((a) => a.textContent).join("|")}`);
   if (find) { find.value = ""; find.dispatchEvent(new Event("input", { bubbles: true })); }
 
+  // 4b. A slow machine (it answered too slowly): its agents as last seen, and it reads slow, never not reachable or unreadable.
+  { const keep = H.agents["hosted-2"];
+    H.agents["hosted-2"] = { ...clone(keep), readAt: ago(90), slow: true, busy: { load: 6.5, cpu: 97 }, why: "hosted-2 is slow right now. These are its agents as last seen." }; reset();
+    await place.sidebar(side(), R("/agents"), fresh(), again());
+    await until(() => !!locRow("m:hosted-2")?.querySelector(".or-tree-item")?.title?.includes(LWORDS.slow));
+    check("a slow machine reads slow in the tree, never not reachable, and keeps its agents' rows", !!sideRow("m:hosted-2:scout@lab") && !!locRow("m:hosted-2")?.querySelector(".or-tree-item")?.title?.includes(LWORDS.slow) && !locRow("m:hosted-2")?.querySelector(".or-tree-item")?.title?.includes(LWORDS.notReachable), locRow("m:hosted-2")?.querySelector(".or-tree-item")?.title);
+    await place.main(main(), R(agentsLink({ scope: scopeKey.loc("m:hosted-2") })), fresh(), again());
+    await until(() => !!$("#main [data-location]"));
+    check("its Location page says it's slow, with its agents as of when, and why: busy", !!$("#main .or-notice.stale")?.textContent.startsWith("hosted-2 is slow right now. Showing its agents as of ") && !!$("#main .or-notice.stale")?.textContent.includes("It's busy: load 6.5 per CPU."), $("#main .or-notice.stale")?.textContent);
+    // Its agents' own pages say the same: slow, with why, never "couldn't be reached".
+    await place.main(main(), R(ctx.href({ agent: "m:hosted-2:scout@lab", tab: "about" })), fresh(), again());
+    await until(() => !!$("#main .ahead2 [role=status]"));
+    const line = $("#main .ahead2 [role=status]")?.textContent ?? "";
+    check("a slow machine's agent page says it's slow, with its agents as of when and why, never couldn't be reached",
+      line.startsWith("hosted-2 is slow right now. Showing its agents as of ") && line.includes("It's busy: load 6.5 per CPU.") && !line.includes("couldn't be reached"), line);
+    H.agents["hosted-2"] = keep; reset(); }
   // 5. A machine shown as last seen: its agents keep their place, aren't counted as working, and say when they were seen.
   const live = H.agents["hosted-2"];
   H.agents["hosted-2"] = { ...clone(live), readAt: ago(90), why: MWORDS.lastSeen("hosted-2") }; reset();
@@ -278,9 +296,9 @@ window.harness.run = async () => {
   const page = (agent, tab = "") => R(ctx.href({ agent, ...(tab ? { tab } : {}) }));
   await place.main(main(), page("m:laptop:checker@team", "about"), fresh(), again());
   check("its page names it and its machine", main().querySelector(".ahead2 b")?.textContent === "checker" && $("#main [data-machine-sub]")?.textContent === "Codex · dev · laptop", $("#main [data-machine-sub]")?.textContent);
-  check("its state, in the Agents pages' words", $("#main [data-machine-chip] [data-true-state]")?.textContent === "Offline", $("#main [data-machine-chip]")?.textContent);
+  check("its state, in the Agents pages' words", $("#main [data-machine-chip] [data-true-state]")?.textContent === "Stopped unexpectedly", $("#main [data-machine-chip]")?.textContent);
   const about = Object.fromEntries($$("#main table.tbl tr").map((tr) => [tr.cells[0]?.textContent, tr.cells[1]?.textContent]));
-  check("About rows: machine, seat, app, model and the same state", about.Machine === "laptop" && about.Seat === "checker@team" && about.App === "Codex" && about.Model === "opus" && about.State === "Offline", JSON.stringify(about));
+  check("About rows: machine, seat, app, model and the same state", about.Machine === "laptop" && about.Seat === "checker@team" && about.App === "Codex" && about.Model === "opus" && about.State === "Stopped unexpectedly", JSON.stringify(about));
   const tabs = $$("#main nav[data-machine-tabs] a");
   check("its tabs: Conversation, Terminal, Work, What it knows and About, each at its own address, About selected", tabs.map((a) => a.textContent).join("|") === `Conversation|${MTWORDS.terminal}|Work|What it knows|${MTWORDS.about}`
     && tabs.every((a) => a.getAttribute("href") === ctx.href({ agent: "m:laptop:checker@team", tab: a.dataset.tab })) && tabs.find((a) => a.getAttribute("aria-current") === "page")?.textContent === MTWORDS.about, tabs.map((a) => `${a.textContent}=${a.getAttribute("href")}`).join(" "));
@@ -297,6 +315,33 @@ window.harness.run = async () => {
   await place.main(main(), page("m:laptop:checker@team"), fresh(), again());
   await until(() => !!$("#main [data-conv-gap]"));
   check("Conversation: says its conversation doesn't show here yet, with the step", !!$("#main [data-conv-gap]")?.textContent.startsWith(MWORDS.convGap("checker", "laptop")) && !!$("#main [data-conv-gap] [data-attach]"), $("#main [data-conv-gap]")?.textContent);
+  // A link too slow to answer the sessions read: its own words and Try again, never "doesn't show in this Studio yet".
+  H.sessionsSlow = true;
+  await place.main(main(), page("m:laptop:checker@team"), fresh(), again());
+  await until(() => !!$("#main [data-conv-slow]"));
+  check("Conversation: a slow link says so, with Try again, not the 'doesn't show here' line", $("#main [data-conv-slow] p")?.textContent === "That machine is too slow to answer just now. Trying again…"
+    && $("#main [data-conv-again]")?.textContent === "Try again" && !$("#main [data-conv-gap]"), $("#main [data-conv-slot]")?.textContent);
+  // Past the automatic tries the words say it stopped (never "Trying again…" with nothing coming); Try again starts the count over.
+  for (let k = 0; k < 3; k++) { await place.main(main(), page("m:laptop:checker@team"), fresh(), again()); await until(() => !!$("#main [data-conv-slow]")); }
+  check("Conversation: past its tries, a slow link says it stopped, with Try again", $("#main [data-conv-slow] p")?.textContent === MWORDS.convSlowStopped("laptop"), $("#main [data-conv-slow] p")?.textContent);
+  $("#main [data-conv-again]")?.click();
+  await place.main(main(), page("m:laptop:checker@team"), fresh(), again()); await until(() => !!$("#main [data-conv-slow]"));
+  check("Conversation: Try again starts the tries over", $("#main [data-conv-slow] p")?.textContent === "That machine is too slow to answer just now. Trying again…", $("#main [data-conv-slow] p")?.textContent);
+  // This page can't reach its own Studio (api's status 0): tried the same way, in api's own words; past the tries it keeps them, never
+  // saying the other machine is slow.
+  H.sessionsSlow = false; H.sessionsOut = true;
+  for (let k = 0; k < 5; k++) { await place.main(main(), page("m:laptop:checker@team"), fresh(), again()); await until(() => !!$("#main [data-conv-slow]")); }
+  check("Conversation: this Studio out of reach is tried in its own words, and past the tries keeps them (never blames that machine)", $("#main [data-conv-slow] p")?.textContent === "This machine isn't answering." && !$("#main [data-conv-gap]"), $("#main [data-conv-slow] p")?.textContent);
+  $("#main [data-conv-again]")?.click(); H.sessionsOut = false;
+  // A machine that can serve the conversation but whose read failed (supported: true): its own reason with Try again, never the gap line.
+  H.sessionsFailed = true;
+  await place.main(main(), page("m:laptop:checker@team"), fresh(), again()); await until(() => !!$("#main [data-conv-slow]"));
+  check("Conversation: a read that failed on a machine that can serve it says its reason, with Try again, not 'doesn't show here'",
+    $("#main [data-conv-slow] p")?.textContent === "This agent's earlier sessions couldn't be read." && !!$("#main [data-conv-again]") && !$("#main [data-conv-gap]"), $("#main [data-conv-slot]")?.textContent);
+  $("#main [data-conv-again]")?.click(); H.sessionsFailed = false;
+  H.sessionsSlow = false;
+  await place.main(main(), page("m:laptop:checker@team"), fresh(), again());
+  await until(() => !!$("#main [data-conv-gap]"));
   check("Conversation: no separate Talk form (one Conversation for every agent)", !$("#main form[data-seat-talk]") && tabs.length === 5 && $("#main nav[data-machine-tabs] a[aria-current='page']")?.dataset.tab === "conv");
   // Work: its queue there, what it needs from you, and Ask; the one text box is the Ask card's (the old 'ask your lead' is gone).
   await place.main(main(), page("m:laptop:checker@team", "work"), fresh(), again());
@@ -378,6 +423,15 @@ window.harness.run = async () => {
   await addPage();
   check("no lead: the owner links it here, never 'Only the owner' or 'ask your lead'", !!$("#main [data-own-rig] [data-link-form]") && !/Only the owner/.test(own()) && !$("#main [data-or-lead]") && !/ask your lead/i.test(own()), own());
   ctx.lead = lead;
+
+  // Smaller cards hide their links, but a seat that can be restarted keeps its Restart, however it stopped.
+  const seat = H.roster[0], roster = H.roster;
+  H.roster = [seat, { ...seat, id: "rests@team", name: "rests", state: "stopped" }, { ...seat, id: "crashed@team", name: "crashed", state: "detached" }]; reset();
+  await place.main(main(), R("/agents?view=cards&size=smaller"), fresh(), again()); await until(() => !!card("rests@team"));
+  const shown = (id, sel) => !!card(id)?.querySelector(sel)?.getClientRects().length;
+  check("Smaller cards: Restart shows on a stopped seat and on one that stopped unexpectedly", shown("rests@team", "[data-restart]") && shown("crashed@team", "[data-restart]"));
+  check("Smaller cards: a running seat's links stay hidden", !!card(LEAD)?.querySelector(".or-agent-card-links a") && !shown(LEAD, ".or-agent-card-links a"));
+  H.roster = roster; store.delete("size");
 
   again(); main().replaceChildren(); side().replaceChildren(); reset();
   return out;
