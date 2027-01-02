@@ -41,6 +41,8 @@ const TOKEN = "contract-test-token";
  *  the connections and network a 0.8.2 hub gives them. */
 const PARTICIPANT = "dev-impl@lab@host-1a2b3c4d";
 const LEAD = "orch-lead@acme@host-5e6f7a8b";
+/** The lead as a delivered request's summary and first line name it when the hub gives no name: its address in the network, without its machine. */
+const LEAD_IN_NETWORK = "orch-lead@acme";
 const CONNECTION = "con_alex";
 const NETWORK = "net7f3a9c";
 
@@ -262,8 +264,8 @@ describe("the network connector against a recorded hub", () => {
     expect(first.error).toBeUndefined();
     expect(first).toMatchObject({ taken: 1, pickupsSent: 0, resultsSent: 0 });
     const [local] = workOf(localRepo, 50);
-    expect(local).toMatchObject({ sourceSession: "daemon@kernel", destinationSession: "dev-impl@lab", summary: `From ${LEAD} via network hub: Summarize the notes`, state: "pending" });
-    expect(local!.body!.split("\n")[0]).toBe(`From ${LEAD} through the network hub ${served.url}, as ${PARTICIPANT} (hub item qitem-hub-1).`);
+    expect(local).toMatchObject({ sourceSession: "daemon@kernel", destinationSession: "dev-impl@lab", summary: `From ${LEAD_IN_NETWORK} via network hub: Summarize the notes`, state: "pending" });
+    expect(local!.body!.split("\n")[0]).toBe(`From ${LEAD_IN_NETWORK} through the network hub ${served.url}, as ${PARTICIPANT} (hub item qitem-hub-1).`);
     // Matched by its connection, under the id that connection derives.
     expect(local!.qitemId).toBe(networkLocalItemId({ nodeId: binding.nodeId, connectionId: CONNECTION }, "qitem-hub-1"));
     // The body came from the show: the pending list leaves it out.
@@ -382,7 +384,7 @@ describe("the network connector against a recorded hub", () => {
     expect(taken).toHaveLength(25);
     for (let n = 1; n <= 25; n++) {
       const item = taken.find((i) => (i.tags ?? []).includes(`network-hub-item:qitem-20261125000000-${n}`));
-      expect(item, `hub item ${n}`).toMatchObject({ summary: `From ${LEAD} via network hub: Item ${n}`, state: "pending" });
+      expect(item, `hub item ${n}`).toMatchObject({ summary: `From ${LEAD_IN_NETWORK} via network hub: Item ${n}`, state: "pending" });
       expect(item!.body).toContain(`Item ${n}.`);
       expect(receipt(`qitem-20261125000000-${n}`)!.queued_sent_at).not.toBeNull();
     }
